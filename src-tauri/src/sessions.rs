@@ -58,23 +58,33 @@ pub fn valid_socket_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
+/// Terminal command line for Attach: PowerShell (`powershell -NoExit -Command`)
+/// so the window stays open after the attach ends, mirroring the old `cmd /k`.
+/// The bash payload is single-quoted: PowerShell takes it as one literal
+/// string and hands it to `sbx` re-quoted with double quotes, so `bash -lc`
+/// still receives `pi-dtach -a <socket_*>` as a single argument.
+pub fn attach_command(name: &str) -> (String, Vec<String>) {
+    let inner = format!("sbx exec -it pi-ai -- bash -lc 'pi-dtach -a {name}'");
+    (
+        "powershell".to_string(),
+        vec!["-NoExit".to_string(), "-Command".to_string(), inner],
+    )
+}
+
 /// Open a NEW Windows Terminal running the interactive attach (`sbx exec -it`
 /// needs a real TTY, which a GUI child process can never provide).
-/// Falls back to `cmd /k` when wt.exe is unavailable (legacy Win10).
+/// Falls back to a bare PowerShell window when wt.exe is unavailable (legacy Win10).
 pub fn attach(name: &str) -> Result<(), String> {
     if !valid_socket_name(name) {
         return Err(format!("invalid session name: {name}"));
     }
-    let inner = format!("sbx exec -it pi-ai -- bash -lc \"pi-dtach -a {name}\"");
+    let (exe, args) = attach_command(name);
     let mut ok = std::process::Command::new("wt.exe")
-        .args(["cmd", "/k"])
-        .arg(&inner)
+        .arg(&exe)
+        .args(&args)
         .spawn();
     if ok.is_err() {
-        ok = std::process::Command::new("cmd")
-            .args(["/k"])
-            .arg(&inner)
-            .spawn();
+        ok = std::process::Command::new(&exe).args(&args).spawn();
     }
     ok.map(|_| ()).map_err(|e| format!("cannot open terminal for attach: {e}"))
 }
@@ -139,6 +149,18 @@ mod tests {
         let rows = parse_sessions(out);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].name, "socket_20261025.091612.863");
+    }
+
+    #[test]
+    fn attach_runs_through_powershell() {
+        let (exe, args) = attach_command("socket_20261025.150210.447");
+        assert_eq!(exe, "powershell");
+        assert_eq!(args[0], "-NoExit");
+        assert_eq!(args[1], "-Command");
+        assert_eq!(
+            args[2],
+            "sbx exec -it pi-ai -- bash -lc 'pi-dtach -a socket_20261025.150210.447'"
+        );
     }
 
     #[test]
