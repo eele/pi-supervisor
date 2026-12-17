@@ -1,0 +1,228 @@
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -66,9 +66,21 @@ pub fn get_sandbox(st: tauri::State<'_, Arc<AppState>>) -> SandboxInfo {
+     st.sandbox.lock().unwrap().clone()
+ }
+ 
++/// PARALLEL-TEST FORK gate. This build is meant to run WHILE the live
++/// pi-supervisor keeps serving the host, so every entry point that mutates
++/// host-global state or the real sandbox is refused here (belt-and-braces on
++/// top of the UI discipline in AGENTS.md):
++///   recreate/push tokens → `sbx rm --force pi-ai` / writes into the live sandbox
++///   attach               → spawns wt.exe and hardcodes pi-ai
++///   autostart            → HKCU Run value `PiSupervisor` is one shared name
++///   legacy startup       → renames files in the user Startup folder
++/// Pageant start/stop is gated in supervisor.rs (its Stop is
++/// `taskkill /IM pageant.exe`, which would kill the SHARED agent).
++const FORK_GATE: &str = "[fork] gated in the parallel test build: this instance runs next to the live pi-supervisor (see AGENTS.md)";
++
+ #[tauri::command]
+-pub fn recreate_sandbox(st: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+-    sandbox::start_recreate(&st)
++pub fn recreate_sandbox(_st: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
++    Err(FORK_GATE.into())
+ }
+ 
+ #[tauri::command]
+@@ -77,15 +89,8 @@ pub fn get_recreate_state(st: tauri::State<'_, Arc<AppState>>) -> RecreateState
+ }
+ 
+ #[tauri::command]
+-pub async fn push_tokens(st: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
+-    let name = st.cfg.lock().unwrap().sandbox_name.clone();
+-    if matches!(
+-        st.sandbox.lock().unwrap().state,
+-        sandbox::SandboxState::NotCreated
+-    ) {
+-        return Err(format!("sandbox {name} is not created"));
+-    }
+-    crate::tokens::push_all(&name)
++pub async fn push_tokens(_st: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
++    Err(FORK_GATE.into())
+ }
+ 
+ #[tauri::command]
+@@ -94,8 +99,8 @@ pub fn get_sessions(st: tauri::State<'_, Arc<AppState>>) -> SessionsSnapshot {
+ }
+ 
+ #[tauri::command]
+-pub async fn attach_session(name: String) -> Result<(), String> {
+-    sessions::attach(&name)
++pub async fn attach_session(_name: String) -> Result<(), String> {
++    Err(FORK_GATE.into())
+ }
+ 
+ #[tauri::command]
+@@ -104,8 +109,8 @@ pub fn get_autostart() -> bool {
+ }
+ 
+ #[tauri::command]
+-pub async fn set_autostart(on: bool) -> Result<(), String> {
+-    config::autostart_set(on)
++pub async fn set_autostart(_on: bool) -> Result<(), String> {
++    Err(FORK_GATE.into())
+ }
+ 
+ // ── PS Audit tab queries ──────────────────────────────────────────
+@@ -150,5 +155,6 @@ pub async fn get_ps_op_detail(
+ 
+ #[tauri::command]
+ pub async fn disable_legacy_startup() -> Vec<String> {
+-    config::disable_legacy_startup()
++    eprintln!("[fork] disable_legacy_startup gated: {FORK_GATE}");
++    Vec::new()
+ }
+diff --git a/src-tauri/src/psaudit.rs b/src-tauri/src/psaudit.rs
+--- a/src-tauri/src/psaudit.rs
++++ b/src-tauri/src/psaudit.rs
+@@ -18,7 +18,13 @@ use rusqlite::{params, Connection, OptionalExtension};
+ pub const AUDIT_MAX_STDOUT: usize = 1_000_000;
+ pub const AUDIT_MAX_STDERR: usize = 262_144;
+ 
++/// Audit DB location. PI_SU_HOME overrides the ~/.pi-su directory — the
++/// PARALLEL TEST FORK sets it so its rows never land in the live install's
++/// ps-audit.db (which the real UI's PS Audit tab reads).
+ pub fn db_path() -> Option<PathBuf> {
++    if let Some(home) = std::env::var_os("PI_SU_HOME") {
++        return Some(PathBuf::from(home).join("ps-audit.db"));
++    }
+     std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".pi-su").join("ps-audit.db"))
+ }
+ 
+diff --git a/src-tauri/src/services/bridge.rs b/src-tauri/src/services/bridge.rs
+--- a/src-tauri/src/services/bridge.rs
++++ b/src-tauri/src/services/bridge.rs
+@@ -24,6 +24,17 @@ use crate::util::Flag;
+ pub const DEFAULT_PORT: u16 = 60022;
+ const AGENT_MAX_MSGLEN: usize = 262_144;
+ 
++/// FORK: PI_BRIDGE_PORT moves the agent bridge off the single-instance-by-bind
++/// port so the parallel test build can test it without stealing :60022.
++/// NOTE: any port the fork binds still forwards to the SHARED Pageant —
++/// keep bridge intent off unless a test really needs it.
++pub fn port() -> u16 {
++    std::env::var("PI_BRIDGE_PORT")
++        .ok()
++        .and_then(|s| s.parse().ok())
++        .unwrap_or(DEFAULT_PORT)
++}
++
+ fn token_path() -> Option<std::path::PathBuf> {
+     std::env::var_os("USERPROFILE")
+         .map(|p| std::path::PathBuf::from(p).join(".ssh").join("agent-bridge-token"))
+diff --git a/src-tauri/src/services/notify.rs b/src-tauri/src/services/notify.rs
+--- a/src-tauri/src/services/notify.rs
++++ b/src-tauri/src/services/notify.rs
+@@ -19,9 +19,20 @@ use crate::util::{run_cmd, Flag};
+ pub const PORT: u16 = 60000;
+ const MAX_BODY: usize = 1_000_000; // same 1 MB cap as server.js
+ 
++/// FORK: PI_NOTIFY_PORT moves the hub off the single-instance-by-bind port
++/// so the parallel test build can exercise notify end-to-end without
++/// stealing :60000 from the live instance.
++pub fn port() -> u16 {
++    std::env::var("PI_NOTIFY_PORT")
++        .ok()
++        .and_then(|s| s.parse().ok())
++        .unwrap_or(PORT)
++}
++
+ pub fn bind() -> Result<TcpListener, String> {
+-    TcpListener::bind(("0.0.0.0", PORT))
+-        .map_err(|e| format!("cannot bind port {PORT} ({e}) — notify already running?"))
++    let port = port();
++    TcpListener::bind(("0.0.0.0", port))
++        .map_err(|e| format!("cannot bind port {port} ({e}) — notify already running?"))
+ }
+ 
+ pub fn run(listener: TcpListener, stop: Arc<Flag>) {
+diff --git a/src-tauri/src/supervisor.rs b/src-tauri/src/supervisor.rs
+--- a/src-tauri/src/supervisor.rs
++++ b/src-tauri/src/supervisor.rs
+@@ -16,13 +16,19 @@ use crate::util::Flag;
+ pub const HOSTPS_RUNNING_SUB: &str =
+     "http://0.0.0.0:37022/mcp · Bearer (HKCU HOST_PS_KEY) · audit → ~/.pi-su/ps-audit.db";
+ 
++/// Same line, but carrying the ACTUAL configured port (the fork runs on a
++/// non-default port, where the const above would be a lie).
++pub fn hostps_running_sub(port: u16) -> String {
++    format!("http://0.0.0.0:{port}/mcp · Bearer (HKCU HOST_PS_KEY) · audit → ~/.pi-su/ps-audit.db")
++}
++
+ pub fn hostps_stopped_sub(port: u16) -> String {
+     format!(":{port} access-disabled — stopped from the UI, port stays held (agent gets DISABLED, not a connection error)")
+ }
+ 
+ pub fn start(st: &Arc<AppState>, id: &str) -> Result<(), String> {
+     match id {
+-        "pageant" => start_pageant(st),
++        "pageant" => gate_pageant(),
+         "bridge" => start_bridge(st),
+         "notify" => start_notify(st),
+         "hostps" => start_hostps(st),
+@@ -30,14 +36,17 @@ pub fn start(st: &Arc<AppState>, id: &str) -> Result<(), String> {
+     }
+ }
+ 
++/// FORK GATE: Pageant is a HOST-GLOBAL process (one agent pipe for every
++/// sandbox + the host shells). Start merges keys into the shared instance
++/// and Stop is `taskkill /IM pageant.exe` — either way the live sandbox's
++/// SSH dies. So the fork never touches it; the service row stays `stopped`.
++fn gate_pageant() -> Result<(), String> {
++    Err("[fork] pageant is host-global and gated in the parallel test build (its Stop is taskkill /IM pageant.exe)".into())
++}
++
+ pub fn stop(st: &Arc<AppState>, id: &str) -> Result<(), String> {
+     match id {
+-        "pageant" => {
+-            pageant::kill()?;
+-            st.set_service_state(0, "stopped", None);
+-            set_intent(st, "pageant", false);
+-            Ok(())
+-        }
++        "pageant" => gate_pageant(),
+         "bridge" => stop_listener(st, 1),
+         "notify" => stop_listener(st, 2),
+         "hostps" => stop_hostps(st),
+@@ -112,7 +121,7 @@ fn start_pageant(st: &Arc<AppState>) -> Result<(), String> {
+ 
+ fn start_bridge(st: &Arc<AppState>) -> Result<(), String> {
+     // Bind on the CALLER thread: port conflicts report synchronously.
+-    let listeners = match bridge::bind(bridge::DEFAULT_PORT) {
++    let listeners = match bridge::bind(bridge::port()) {
+         Ok(l) => l,
+         Err(e) => {
+             st.set_service_state(1, "failed", Some(e.clone()));
+@@ -195,7 +204,7 @@ pub fn hostps_ensure(st: &Arc<AppState>) -> Result<(), String> {
+     st.set_service_state(
+         3,
+         if on { "running" } else { "stopped" },
+-        Some(if on { HOSTPS_RUNNING_SUB.into() } else { hostps_stopped_sub(ctx.port) }),
++        Some(if on { hostps_running_sub(ctx.port) } else { hostps_stopped_sub(ctx.port) }),
+     );
+     Ok(())
+ }
+@@ -204,7 +213,7 @@ fn start_hostps(st: &Arc<AppState>) -> Result<(), String> {
+     hostps_ensure(st)?;
+     let ctx = st.hostps.lock().unwrap().clone().ok_or("hostps not initialized")?;
+     ctx.enabled.store(true, Ordering::Relaxed);
+-    st.set_service_state(3, "running", Some(HOSTPS_RUNNING_SUB.into()));
++    st.set_service_state(3, "running", Some(hostps_running_sub(ctx.port)));
+     set_intent(st, "hostps", true);
+     Ok(())
+ }
+diff --git a/src-tauri/tauri.conf.json b/src-tauri/tauri.conf.json
+--- a/src-tauri/tauri.conf.json
++++ b/src-tauri/tauri.conf.json
+@@ -1,8 +1,8 @@
+ {
+   "$schema": "https://schema.tauri.app/config/2",
+-  "productName": "Pi Supervisor",
++  "productName": "Pi Supervisor Test",
+   "version": "0.1.0",
+-  "identifier": "com.pisupervisor.app",
++  "identifier": "com.pisupervisor.test",
+   "build": {
+     "beforeDevCommand": "npm run dev",
+     "beforeBuildCommand": "npm run build",

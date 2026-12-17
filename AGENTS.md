@@ -1,0 +1,214 @@
+# AGENTS.md — working rules for AI agents on this repo
+
+This file is the operating contract for automated agents (Pi, CI bots, helper
+scripts) touching pi-supervisor. The product runs **on the host, next to the
+agent's own sandbox**, so a careless test run can take down the very channel
+the agent is talking through. Read the *Hard rules* section before touching
+anything that starts a process, opens a port, or mutates host-global state.
+
+## What this deployment looks like
+
+- The **live instance** is the installed build at
+  `%USERPROFILE%\Applications\pi-supervisor\pi-supervisor.exe`, autostarted via
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, started by
+  `scripts\start-supervisor.ps1`.
+- It serves the sandbox and this agent:
+  | endpoint | default | what it is |
+  | --- | --- | --- |
+  | host PowerShell MCP gateway | `37022` (`PI_PS_PORT`) | the `host-powershell` MCP this repo's tests use |
+  | agent bridge | `60022` (`PI_BRIDGE_PORT`) | Pi ↔ Claude Code / Codex bridge |
+  | notify | `60000` (`PI_NOTIFY_PORT`) | `POST /notify` desktop toasts |
+  | WebView2 CDP | none by default | only ever opened by a test harness through `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` |
+- The gateway token is `%USERPROFILE%\.pi\agent\host-ps-key` (32 hex,
+  `0600`), mirrored into `HKCU\Environment\HOST_PS_KEY`. **Never print it**;
+  read it into a variable.
+- The sandbox reaches the host as `host.docker.internal`; the host reaches the
+  sandbox as `169.254.1.2`.
+
+## Hard rules (violating any of these breaks the agent's own lifeline)
+
+1. **Never stop/start/restart the live supervisor**, its autostart value, or
+   its installed copy under `%USERPROFILE%\Applications`. Testing a UI change
+   means running the *fork* (below), never patching the installed exe.
+2. **Never let a second instance do host-global or destructive work.** In the
+   fork build this is enforced in code (`tests/parallel-fork/fork-isolation.patch`
+   gates `recreate_sandbox`, `push_tokens`, `attach_session`, `set_autostart`,
+   `disable_legacy_startup`, and Pageant start/stop). Keep those gates in the
+   patch. In particular `recreate_sandbox` runs `sbx rm --force pi-ai`: it
+   deletes the sandbox the agent itself is running in.
+3. **Never kill Pageant** (`C:\Program Files\TortoiseGit\bin\pageant.exe`) from
+   a test instance or a test script. Killing it wipes every loaded private
+   key; only the live supervisor's own toggle is legitimate.
+4. **Never kill processes by name.** `Get-Process pi-supervisor | Stop-Process`
+   kills the live instance too. Teardown is by recorded PID only
+   (`fork.pid`, written by `run-fork.ps1`; `stop-fork.ps1` enforces it and
+   refuses when the pidfile is missing).
+5. **Never write into the real sandbox** (`/home/agent/.pi/agent/mcp.json`,
+   `settings.json`, `host-ps-key`) from a test path, and never exercise
+   `push_tokens` / `attach_session` against it.
+6. **CDP is a host-wide hole.** WebView2 is Chromium, so
+   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=N` opens a
+   DevTools server that can drive *every* webview of that process. WebView2
+   binds it to loopback, so it is useless from the sandbox unless the fork was
+   started with `-PublicCdp` (`--remote-debugging-address=0.0.0.0`), which
+   exposes the UI to the whole LAN. Therefore: `-PublicCdp` is only ever passed
+   for the duration of a test run (`run-fork.ps1 -PublicCdp`), and the run ends
+   with `stop-fork.ps1`, which closes the port. Never pass it to the installed
+   instance, never leave a fork running with it.
+7. **The fork is not a product.** Its identifier is `com.pisupervisor.test`,
+   productName `Pi Supervisor Test`. Never ship it, never copy its binary into
+   `%USERPROFILE%\Applications`, never register it in autostart.
+8. **Isolation is not optional.** A test instance must run with its own
+   identifier, own `PI_SU_HOME` (audit DB), own `PI_PS_PORT` and, if the
+   services are enabled, own `PI_BRIDGE_PORT`/`PI_NOTIFY_PORT`. A test instance
+   that shares any of those with the live one is a conflict waiting to happen
+   (single-instance mutex → the test build refuses to start; WebView2 UDF →
+   "the prior web view instance configuration didn't fulfil my requirements").
+9. **Host failures are reported, not retried away.** A failed
+   `mcp__host_powershell__*` call, a `[HOST_PS_GATEWAY_*]` prefix, or a result
+   marked *partial output* means: stop, show the raw error, retry at most once.
+   Never substitute sandbox-local commands and claim they ran on the host.
+10. **Verify before declaring success.** Every "it works" claim in a PR here
+    should be backed by the checks in *Post-run verification* below, with the
+    observed output quoted.
+
+## The parallel E2E harness (`tests/parallel-fork/`)
+
+This is how you test a real change end-to-end (real UI + real host execution)
+without touching the live instance. It was proven working on 2026-12-17.
+
+| file | role |
+| --- | --- |
+| `fork-isolation.patch` | the only source delta a test build needs: `com.pisupervisor.test` identifier/productName, `PI_SU_HOME`, `PI_PS_PORT`, `PI_BRIDGE_PORT`, `PI_NOTIFY_PORT`, command gates, Pageant gate |
+| `make-fork.ps1` | clone repo → `C:\Users\ele\Tea\pi-supervisor-test` and apply the patch (idempotent) |
+| `build-fork.ps1` | host `cargo build --release --features custom-protocol` (log/exit files) + `npm install`, `vite build`, `playwright install chromium` |
+| `run-fork.ps1` | start the fork **by absolute path** with isolated env, optionally `-PublicCdp`; records `fork.pid`, prints the port/PID table |
+| `stop-fork.ps1` | kill **only** the recorded PID, confirm the live instance survived |
+| `fork.config.json` | copied to `config.json` next to the fork exe by `build-fork.ps1`: gateway on `37099`, Pageant/bridge/notify off, `sandbox_name = pi-su-fork-void` (a name no recreate path can match) |
+| `fork.spec.ts` | the E2E suite: runs *from the sandbox*, drives the fork's real UI over CDP and its gateway over HTTP |
+| `../playwright.fork.config.ts` | runner config (no `webServer`, 300 s timeouts) |
+
+### Why not `tests/e2e-real`?
+
+`tests/e2e-real/*.spec.ts` launch `target/debug/pi-supervisor.exe` themselves
+and assume the *default* ports (`GATEWAY = http://127.0.0.1:37022/mcp`, CDP
+`9223`). Run against a machine where the live instance is up and they either
+lose the mutex race, or worse, drive the live instance's real gateway. Keep them
+for CI-style "nothing else is running" runs; use the fork harness whenever the
+live supervisor must stay serving.
+
+### Run it
+
+Host side (through the `host-powershell` MCP, all long steps backgrounded with
+log + exit-code files — the gateway call itself caps at 600 s / 64 KB per
+stream):
+
+```powershell
+& tests\parallel-fork\make-fork.ps1
+& tests\parallel-fork\build-fork.ps1      # poll build.log / build.exit
+& tests\parallel-fork\run-fork.ps1 -PublicCdp
+```
+
+Sandbox side (the runner needs its own `node_modules`, because the shared one
+under `C:\Users\ele\Tea` only has the `win32-x64` esbuild binary):
+
+```bash
+export NODE_USE_ENV_PROXY=0 \
+       NO_PROXY=localhost,127.0.0.1,::1,gateway.docker.internal,host.docker.internal,169.254.1.1
+export FORK_CDP=http://169.254.1.1:9224 \
+       FORK_GATEWAY=http://host.docker.internal:37099/mcp \
+       LIVE_GATEWAY=http://host.docker.internal:37022/mcp \
+       PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright
+npx playwright test -c playwright.fork.config.ts --reporter=list
+```
+
+Teardown on the host: `& tests\parallel-fork\stop-fork.ps1`.
+
+What `fork.spec.ts` covers today — and what each assertion proves:
+
+1. UI shows the *fork's* gateway port (`37099`, not the live `37022`) → the
+   instance under test is identifiable from the screen, so a screenshot can
+   never be confused with the live one.
+2. `Push Tokens` and the Pageant toggle return the gate error instead of
+   touching the live host.
+3. Auth on the private port: no token → 401, wrong token → 401, real token →
+   200.
+4. Business logic: `tools/call powershell` really executes on the host and the
+   row shows up in the fork's own PS Audit tab (grep the `<div class="cmd">`
+   cells — the table's `code`/`pre` nodes are empty on a row that was paged in).
+5. `Stop` → the gateway answers `DISABLED` on the fork port while the live port
+   still returns `exit_code`; then `Start` restores it.
+6. The fork still reads live host state (sandbox chip = `pi-ai`, `sbx list`
+   parsed correctly).
+
+### Sandbox-side network facts (learned the hard way)
+
+- `HTTP_PROXY`/`HTTPS_PROXY` are set in the sandbox and Node ≥ 22 honours them
+  when `NODE_USE_ENV_PROXY=1` (the image default). Requests to
+  `169.254.1.1:9224` then fail with `Request was cancelled` / `Unexpected
+  status 500`. Fix: `NODE_USE_ENV_PROXY=0` **and** an explicit `NO_PROXY` list.
+  `curl` needs `--noproxy '*'`.
+- `host.docker.internal` resolves to `::1` and the sandbox's `::1` is its own
+  loopback: **it cannot reach the host.** Use `host.docker.internal` for the
+  gateway (the relay handles it) and the IP literal `169.254.1.1` for CDP.
+- CDP is only reachable from the sandbox when `run-fork.ps1 -PublicCdp` added
+  `--remote-debugging-address=0.0.0.0`; a plain `--remote-debugging-port` binds
+  loopback on the host.
+- `chromium.connectOverCDP("http://host:port")` requests `/json/version/`**with
+  a trailing slash**, and WebView2 answers that with HTTP 500 ("this does not
+  look like a DevTools server"). `fork.spec.ts` therefore fetches
+  `/json/version` itself and hands Playwright the `webSocketDebuggerUrl`.
+- Playwright browsers: the host cache lives in `%LOCALAPPDATA%\ms-playwright`
+  (created by `build-fork.ps1`); the sandbox runner uses `~/.cache/ms-playwright`.
+
+### Known measurement trap
+
+Every host PowerShell call is written to the audit DB, *including the probe you
+use to check the audit DB*. Greping for a marker with a literal pattern makes
+that literal appear in the live DB as the probe's own command text, so a naive
+"did fork rows leak into `~/.pi-su`?" check reports a leak that never happened.
+Either build the needle at runtime (`('fork-' + 'e2e' + [char]45)`) or use a
+one-off marker that was only ever sent to the fork port, and always run a
+positive control against the fork DB.
+
+## Environment variables
+
+| var | default | notes |
+| --- | --- | --- |
+| `PI_SU_HOME` | `%USERPROFILE%\.pi-su` | audit DB + logs location; a fork must set it |
+| `PI_PS_PORT` | `37022` | host PowerShell gateway |
+| `PI_BRIDGE_PORT` | `60022` | agent bridge |
+| `PI_NOTIFY_PORT` | `60000` | notify |
+| `FORK_CDP_PORT` | `9224` | `run-fork.ps1 -CdpPort`; the repo's own `tests/e2e-real` suites use `9223` |
+| `HOST_PS_KEY` | from `~/.pi/agent/host-ps-key` | gateway token; `HKCU\Environment` mirror lets the autostarted instance find it |
+| `FORK_DIR` | `C:\Users\ele\Tea\pi-supervisor-test` | fork checkout used by the scripts |
+| `FORK_CDP` / `FORK_GATEWAY` / `LIVE_GATEWAY` | `http://169.254.1.1:9224` / `:37099` / `:37022` | spec inputs |
+| `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` | unset | only ever set for a fork run, together with `-PublicCdp` |
+
+## Post-run verification (do all of these, quote the output)
+
+1. `Get-CimInstance Win32_Process -Filter "Name='pi-supervisor.exe'"` → the
+   live PID is unchanged and the fork PID is gone.
+2. `Get-NetTCPConnection -State Listen` → `37022`/`60022`/`60000` still owned by
+   the **live** PID, `37099`/`9224` gone.
+3. `POST http://host.docker.internal:37022/mcp` `health` → `disabled:false`,
+   `db_ok:true`, `sse_ok:true`, and an `uptime_seconds` that proves the live
+   instance was never restarted.
+4. No audit leak, per the trap above.
+5. Nothing was committed from the fork tree; the fork's `target/`, `.pisu/`,
+   `build.log`, `build.exit` stay out of git (they are outside the repo by
+   design — the fork is a sibling directory, not a worktree).
+
+## Related invariants elsewhere in the repo
+
+- `src-tauri/src/services/hostps.rs` persists the key to
+  `HKCU\Environment\HOST_PS_KEY`; the regression test
+  `registry_read_matches_user_env` exists because reading HKCU with
+  `[Environment]::GetEnvironmentVariable` returns the *process* value and gave a
+  false "no key" diagnosis.
+- Sandbox state must always come from `sbx list` / `sbx inspect`, never from
+  `docker ps --filter name=pi-` — the sandbox-chip assertion in `fork.spec.ts`
+  is there to keep that from regressing.
+- The UI's sandbox chip lives in `src/lib/components/StatusBar.svelte` /
+  `ServicesPanel.svelte`; `#sandbox-name` is the supervisor's own config name,
+  not the real sandbox id.

@@ -48,3 +48,8 @@ config.json.tmp
 release-screenshot.png
 screenshot.png
 screenshot.png
+
+# parallel-fork E2E artifacts
+/test-results/
+/playwright-report/
+/tests/parallel-fork/report.json

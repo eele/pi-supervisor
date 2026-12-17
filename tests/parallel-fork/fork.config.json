@@ -1,0 +1,15 @@
+{
+  "sandbox_name": "pi-su-fork-void",
+  "mount_paths": ["C:\\Users\\ele\\Tea"],
+  "zot_repo": "zot.byte.art/blackbox/pi-kit",
+  "kit_fallback_tag": "",
+  "services": {
+    "pageant": false,
+    "bridge": false,
+    "notify": false,
+    "hostps": true,
+    "hostps_sse": "auto",
+    "hostps_port": 37099
+  },
+  "window": null
+}
