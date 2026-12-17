@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::AppConfig;
 use crate::sandbox::SandboxInfo;
+use crate::services::sessync::{EngineMsg, SessyncStatus};
 use crate::sessions::SessionsSnapshot;
 use crate::util::Flag;
 
@@ -44,10 +45,16 @@ pub struct AppState {
     /// config.json existed but failed to parse at startup (defaults in
     /// use) — surfaced on the statusbar so silent wrong-settings can't hide.
     pub config_corrupt: bool,
-    /// Fixed order: [pageant, bridge, notify, hostps].
+    /// Fixed order: [pageant, bridge, notify, hostps, sessync].
     pub services: Mutex<Vec<ServiceRuntime>>,
     /// hostps runtime (audit handle + enabled mode); None until setup runs.
     pub hostps: Mutex<Option<std::sync::Arc<crate::services::hostps::Ctx>>>,
+    /// Session Hub card snapshot (engine writes, get_sessync_status reads).
+    pub sessync_status: Mutex<SessyncStatus>,
+    /// Engine mailbox; None while the service is stopped.
+    pub sessync_tx: Mutex<Option<std::sync::mpsc::Sender<EngineMsg>>>,
+    /// Cancel request for the in-flight sync pass (checked between files).
+    pub sessync_cancel: std::sync::Arc<Flag>,
     pub sandbox: Mutex<SandboxInfo>,
     pub sessions: Mutex<SessionsSnapshot>,
     pub recreate: Mutex<RecreateState>,
@@ -87,8 +94,16 @@ impl AppState {
                     "Host PowerShell MCP",
                     "http://0.0.0.0:37022/mcp · Bearer (HKCU HOST_PS_KEY) · audit → ~/.pi-su/ps-audit.db",
                 ),
+                mk(
+                    "sessync",
+                    "Session Hub",
+                    "http://0.0.0.0:60030/v1/sessions · pi-hub v3 · upstream sync to pi.byte.art",
+                ),
             ]),
             hostps: Mutex::new(None),
+            sessync_status: Mutex::new(SessyncStatus::default()),
+            sessync_tx: Mutex::new(None),
+            sessync_cancel: Arc::new(Flag::new(false)),
             sandbox: Mutex::new(SandboxInfo {
                 // Unknown until the first probe lands; start conservative.
                 state: crate::sandbox::SandboxState::NotCreated,

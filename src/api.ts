@@ -8,6 +8,7 @@ import type {
   ServiceId,
   ServiceInfo,
   SessionsSnapshot,
+  SessyncStatus,
 } from "./types";
 
 /**
@@ -30,6 +31,7 @@ interface MockState {
   autostart: boolean;
   legacyDisabled: string[];
   psops: PsOpFull[]; // newest first
+  sessync: SessyncStatus & { _tick: number }; // _tick drives the mock sync animation
 }
 
 // Deterministic ps_op_log fixtures for the PS Audit tab (mock mode).
@@ -99,6 +101,12 @@ const MOCK: MockState = {
         "http://0.0.0.0:37022/mcp · Bearer (HKCU HOST_PS_KEY) · audit → ~/.pi-su/ps-audit.db",
       state: "running",
     },
+    sessync: {
+      name: "Session Hub (pi-hub)",
+      subtitle:
+        "http://0.0.0.0:60030 · Bearer (~/.pi-hub/token) · upstream → https://pi.byte.art",
+      state: "running",
+    },
   },
   sandbox: {
     state: "detached",
@@ -120,6 +128,40 @@ const MOCK: MockState = {
   autostart: true,
   legacyDisabled: [],
   psops: mkPsOps(),
+  sessync: {
+    _tick: -1,
+    service: "running",
+    serviceMsg: "http://0.0.0.0:60030 · upstream https://pi.byte.art",
+    mode: "idle",
+    chip: "Synced",
+    caption: "nookhub → pi.byte.art",
+    cancelled: false,
+    pct: 100,
+    phase: "",
+    humanLine: "",
+    protoLine:
+      "DONE push files=12 fail=0 bytes=8493412 rate=943715/s secs=9 · DONE pull files=3 fail=0",
+    filesDone: 0,
+    filesTotal: 0,
+    bytesDone: 0,
+    bytesTotal: 0,
+    rateBps: 0,
+    elapsedS: 0,
+    lastOk: true,
+    lastAtMs: Date.now() - 120_000,
+    lastSummary:
+      "Last sync 2 min ago — ↑ 12 files (8.1 MB) pushed · ↓ 3 files (1.2 MB) pulled",
+    lastProtocol:
+      "DONE push files=12 fail=0 bytes=8493412 rate=943715/s secs=9 · DONE pull files=3 fail=0",
+    errHuman: "",
+    errEvidence: "",
+    details: [],
+    tokenPresent: true,
+    trackedFiles: 41,
+    trackedBytes: 460000000,
+    nodeName: "nookhub",
+    hubUrl: "https://pi.byte.art",
+  },
 };
 
 const RECREATE_STEPS = ["rm", "resolve latest kit", "run -d", "wait ready", "push tokens"];
@@ -132,6 +174,7 @@ declare global {
       setSessions(s: SessionsSnapshot): void;
       setServiceState(id: ServiceId, state: string): void;
       setPsOps(rows: PsOpFull[]): void;
+      setSessync(st: Partial<SessyncStatus>): void;
       reset(): void;
     };
   }
@@ -145,6 +188,11 @@ if (typeof window !== "undefined" && !isTauri()) {
     },
     setPsOps: (rows) => {
       MOCK.psops = [...rows].sort((a, b) => b.id - a.id);
+    },
+    setSessync: (st) => {
+      Object.assign(MOCK.sessync, st);
+      if (st.mode !== undefined && st.mode !== "pull" && st.mode !== "push")
+        MOCK.sessync._tick = -1;
     },
     reset: () => void location.reload(),
   };
@@ -278,4 +326,84 @@ export async function getPsOpDetail(id: number): Promise<PsOpFull | null> {
   if (isTauri()) return invoke<PsOpFull | null>("get_ps_op_detail", { id });
   await delay(40);
   return MOCK.psops.find((r) => r.id === id) ?? null;
+}
+
+// ── Session Sync (pi-hub) ──────────────────────────────────────
+
+export async function getSessyncStatus(): Promise<SessyncStatus> {
+  if (isTauri()) return invoke<SessyncStatus>("get_sessync_status");
+  const m = MOCK.sessync;
+  // Drive the fake pull→push animation one step per poll (2 s tick).
+  if (m._tick >= 0) {
+    m._tick += 1;
+    const t = m._tick;
+    if (t <= 6) {
+      const pct = Math.min(99, t * 17);
+      Object.assign(m, {
+        mode: "pull",
+        chip: "Syncing",
+        caption: "pull → push",
+        phase: `pull ${Math.max(1, Math.round((pct / 100) * 29))} of 29`,
+        pct,
+        bytesDone: Math.round((pct / 100) * 4301184),
+        bytesTotal: 4301184,
+        rateBps: 524288,
+        elapsedS: t * 2,
+        humanLine: `1.9 MB / 4.1 MB · 512 KB/s · ${Math.max(1, Math.round((pct / 100) * 29))} of 29 files · elapsed ${t * 2} s`,
+        protoLine: `PROGRESS pull ${Math.max(1, Math.round((pct / 100) * 29))}/29 ${pct} ${m.bytesDone}/4301184 524288 2026-12-17T14-10-58.jsonl`,
+      });
+    } else if (t <= 10) {
+      const pct = Math.min(99, (t - 6) * 25);
+      Object.assign(m, {
+        mode: "push",
+        chip: "Syncing",
+        caption: "push",
+        phase: `push ${Math.round((pct / 100) * 12)} of 12`,
+        pct,
+        protoLine: `PROGRESS push ${Math.round((pct / 100) * 12)}/12 ${pct} ${Math.round((pct / 100) * 8493412)}/8493412 943715/s`,
+      });
+    } else {
+      m._tick = -1;
+      Object.assign(m, {
+        mode: "idle",
+        chip: "Synced",
+        caption: "nookhub → pi.byte.art",
+        phase: "",
+        pct: 100,
+        protoLine:
+          "DONE push files=12 fail=0 bytes=8493412 rate=943715/s secs=9 · DONE pull files=3 fail=0",
+        lastOk: true,
+        lastAtMs: Date.now(),
+        errHuman: "",
+        errEvidence: "",
+        details: [],
+      });
+    }
+  }
+  const { _tick, ...st } = m;
+  return st;
+}
+
+export async function sessyncNow(): Promise<void> {
+  if (isTauri()) return invoke("sessync_now");
+  if (MOCK.sessync._tick >= 0) throw new Error("sync already running");
+  MOCK.sessync._tick = 0;
+}
+
+export async function sessyncCancel(): Promise<void> {
+  if (isTauri()) return invoke("sessync_cancel");
+  if (MOCK.sessync._tick < 0) return;
+  MOCK.sessync._tick = -1;
+  Object.assign(MOCK.sessync, {
+    mode: "failed",
+    chip: "Sync failed",
+    caption: "cancelled",
+    phase: "",
+    cancelled: true,
+    lastOk: false,
+    lastAtMs: Date.now(),
+    errHuman: "sync cancelled — partial pull discarded, push not attempted",
+    errEvidence: "cancelled by user · Ctrl+C equivalent · process group killed",
+    details: ["sessync cancel → kill process group (bash + curl)", "push-state kept"],
+  });
 }

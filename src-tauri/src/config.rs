@@ -36,6 +36,11 @@ pub struct ServiceIntent {
     /// EXECUTION, never the port (plan r4.1).
     #[serde(default = "on")]
     pub hostps: bool,
+    /// Session Hub: local pi-hub v3 listener (:sessync.port) + upstream
+    /// sync engine. Intent gates BOTH (no hostps-style always-on listener
+    /// here — the hub has no disabled-responder contract).
+    #[serde(default = "on")]
+    pub sessync: bool,
     /// "auto" | "force" | "off" — SSE output-stream negotiation mode.
     #[serde(default = "default_sse")]
     pub hostps_sse: String,
@@ -46,11 +51,90 @@ pub struct ServiceIntent {
 fn on() -> bool {
     true
 }
+fn default_sessync_port() -> u16 {
+    60030
+}
+fn default_hub_url() -> String {
+    "https://pi.byte.art".into()
+}
+fn default_debounce() -> u64 {
+    30
+}
+fn default_interval() -> u64 {
+    300
+}
 fn default_sse() -> String {
     "auto".into()
 }
 fn default_hostps_port() -> u16 {
     37022
+}
+
+/// Session Hub (pi-hub v3 on the host) — storage, hub target, upstream
+/// schedule, plus the last cycle result persisted for the cold-start card.
+/// Empty strings mean "use the default location" (resolved at runtime).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default, rename_all = "snake_case")]
+pub struct SessionHubConfig {
+    pub port: u16,
+    /// Upstream k3s pi-hub. The sandbox keeps talking to THIS service at
+    /// host.docker.internal:<port>; this URL is only the supervisor→hub leg.
+    pub hub_url: String,
+    /// Namespace under sandboxes/<node>/; "" → win-<computername>.
+    pub node_name: String,
+    pub upstream_enabled: bool,
+    /// Hub data dir; "" → %USERPROFILE%\.pi-su\sessions.
+    pub data_dir: String,
+    /// Bearer token file, shared with the sandbox copy (pi-hub-token);
+    /// "" → %USERPROFILE%\.pi-hub\token.
+    pub token_file: String,
+    /// Debounce after a sandbox PUT before the upstream sync fires.
+    pub push_debounce_secs: u64,
+    /// Periodic reconciliation interval.
+    pub sync_interval_secs: u64,
+    /// Last sync-cycle result, so the card can render its Synced/Failed
+    /// state on a cold start (before the engine has run once).
+    pub last: Option<SessyncLast>,
+}
+
+impl Default for SessionHubConfig {
+    fn default() -> Self {
+        Self {
+            port: default_sessync_port(),
+            hub_url: default_hub_url(),
+            node_name: String::new(),
+            upstream_enabled: true,
+            data_dir: String::new(),
+            token_file: String::new(),
+            push_debounce_secs: default_debounce(),
+            sync_interval_secs: default_interval(),
+            last: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default, rename_all = "snake_case")]
+pub struct SessyncLast {
+    pub ok: bool,
+    pub at_ms: u64,
+    pub summary: String,
+    pub protocol: String,
+    pub err_human: String,
+    pub err_evidence: String,
+}
+
+impl Default for SessyncLast {
+    fn default() -> Self {
+        Self {
+            ok: false,
+            at_ms: 0,
+            summary: String::new(),
+            protocol: String::new(),
+            err_human: String::new(),
+            err_evidence: String::new(),
+        }
+    }
 }
 
 /// string | [string] — old configs keep working untouched.
@@ -77,6 +161,7 @@ impl Default for ServiceIntent {
             bridge: true,
             notify: true,
             hostps: true,
+            sessync: true,
             hostps_sse: default_sse(),
             hostps_port: default_hostps_port(),
         }
@@ -104,6 +189,7 @@ pub struct AppConfig {
     /// Last-resort kit tag when zot's tags/list is unreachable ("" = none).
     pub kit_fallback_tag: String,
     pub services: ServiceIntent,
+    pub sessync: SessionHubConfig,
     pub window: Option<WindowState>,
 }
 
@@ -115,6 +201,7 @@ impl Default for AppConfig {
             zot_repo: "zot.byte.art/blackbox/pi-kit".into(),
             kit_fallback_tag: String::new(),
             services: ServiceIntent::default(),
+            sessync: SessionHubConfig::default(),
             window: None,
         }
     }
@@ -284,6 +371,41 @@ mod tests {
         let cfg: AppConfig =
             serde_json::from_str(r#"{"zot_repo":"registry.internal:5000/kit/pi"}"#).unwrap();
         assert_eq!(cfg.zot_repo, "registry.internal:5000/kit/pi");
+    }
+
+    #[test]
+    fn sessync_defaults_and_partial_parse() {
+        // Absent block on an old config → defaults, intent on.
+        let cfg: AppConfig = serde_json::from_str(r#"{"sandbox_name":"pi-ai"}"#).unwrap();
+        assert_eq!(cfg.sessync.port, 60030);
+        assert_eq!(cfg.sessync.hub_url, "https://pi.byte.art");
+        assert!(cfg.sessync.upstream_enabled);
+        assert!(cfg.services.sessync);
+        assert_eq!(cfg.sessync.push_debounce_secs, 30);
+        assert_eq!(cfg.sessync.sync_interval_secs, 300);
+        assert!(cfg.sessync.last.is_none());
+        // Partial block keeps the other defaults
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"sessync":{"hub_url":"http://hub.local:3000","upstream_enabled":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.sessync.hub_url, "http://hub.local:3000");
+        assert!(!cfg.sessync.upstream_enabled);
+        assert_eq!(cfg.sessync.port, 60030);
+        // last-result round trip
+        let mut cfg = cfg;
+        cfg.sessync.last = Some(SessyncLast {
+            ok: false,
+            at_ms: 123,
+            err_human: "Cannot reach pi-hub: http://hub.local:3000".into(),
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        let last = back.sessync.last.unwrap();
+        assert!(!last.ok);
+        assert_eq!(last.at_ms, 123);
+        assert!(last.err_human.contains("hub.local"));
     }
 
     #[test]

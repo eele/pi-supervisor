@@ -152,3 +152,22 @@ pub async fn get_ps_op_detail(
 pub async fn disable_legacy_startup() -> Vec<String> {
     config::disable_legacy_startup()
 }
+
+// ── Session Hub card ───────────────────────────────────────────────
+// Status is a pure snapshot poll (the engine refreshes it); Sync now /
+// Cancel go through the engine mailbox, never block the main thread.
+
+#[tauri::command]
+pub fn get_sessync_status(st: tauri::State<'_, Arc<AppState>>) -> crate::services::sessync::SessyncStatus {
+    (*st.sessync_status.lock().unwrap()).clone()
+}
+
+#[tauri::command]
+pub async fn sessync_now(st: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+    supervisor::sessync_now(&st)
+}
+
+#[tauri::command]
+pub async fn sessync_cancel(st: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+    supervisor::sessync_cancel(&st)
+}

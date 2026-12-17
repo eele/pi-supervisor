@@ -5,6 +5,7 @@
   import SessionsPanel from "./components/SessionsPanel.svelte";
   import ServiceRow from "./components/ServiceRow.svelte";
   import SandboxCard from "./components/SandboxCard.svelte";
+  import SessionSyncCard from "./components/SessionSyncCard.svelte";
   import PsOpsPanel from "./components/PsOpsPanel.svelte";
   import ToggleSwitch from "./components/ToggleSwitch.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
@@ -18,8 +19,11 @@
     getSandbox,
     getServices,
     getSessions,
+    getSessyncStatus,
     pushTokens,
     recreateSandbox,
+    sessyncCancel,
+    sessyncNow,
     setAutostart,
     startService,
     stopService,
@@ -30,6 +34,7 @@
     ServiceId,
     ServiceInfo,
     SessionsSnapshot,
+    SessyncStatus,
     TabId,
   } from "./types";
 
@@ -59,6 +64,14 @@
   let recreate = $state<RecreateState>({ active: false, steps: [], error: null });
   let recreateRunning = $state(false);
   let maximized = $state(false);
+
+  // Session Sync card (Sandbox tab) — polled on the same 2 s beat.
+  let sessync = $state<SessyncStatus | null>(null);
+  let sessyncNowBusy = $state(false);
+  let sessyncCancelBusy = $state(false);
+  const sessyncSyncing = $derived(
+    sessync !== null && (sessync.mode === "pull" || sessync.mode === "push")
+  );
 
   // Poll failure flags (statusbar only; polling always keeps running).
   let servicesError = $state(false);
@@ -148,6 +161,18 @@
       );
     }
     parts.push(`${liveCount} live sessions`);
+    // Sync segment (mockup statusbar: “sync ok (2 min ago)” / “syncing 46%
+    // (pull)” / “sync failed — retry pending”).
+    if (sessync) {
+      if (sessyncSyncing) parts.push(`syncing ${sessync.pct}% (${sessync.mode})`);
+      else if (sessync.chip === "Sync failed") parts.push("sync failed — retry pending");
+      else if (sessync.mode === "off") parts.push("sync off");
+      else if (sessync.lastAtMs > 0) {
+        const s = Math.max(0, Math.round((Date.now() - sessync.lastAtMs) / 1000));
+        const rel = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
+        parts.push(`sync ${sessync.lastOk ? "ok" : "fail"} (${rel} ago)`);
+      } else parts.push("sync idle");
+    }
     parts.push("refresh 3 s");
     let s = parts.join(" · ");
     const errs: string[] = [];
@@ -167,7 +192,8 @@
       servicesError ||
       sandboxError ||
       sessionsError ||
-      sessions.poll_error !== ""
+      sessions.poll_error !== "" ||
+      (sessync !== null && sessync.chip === "Sync failed")
   );
 
   // ── Polling (setInterval inside $effect, cleanup on teardown) ──
@@ -215,6 +241,25 @@
     };
     poll();
     const t = setInterval(poll, 3000);
+    return () => {
+      dead = true;
+      clearInterval(t);
+    };
+  });
+
+  $effect(() => {
+    let dead = false;
+    const poll = async () => {
+      try {
+        const r = await getSessyncStatus();
+        if (dead) return;
+        sessync = r;
+      } catch {
+        /* card simply keeps its last snapshot */
+      }
+    };
+    poll();
+    const t = setInterval(poll, 2000);
     return () => {
       dead = true;
       clearInterval(t);
@@ -306,6 +351,44 @@
       clearInterval(timer);
     };
   });
+
+  // ── Session Sync actions ──────────────────────────────────
+  async function onSessyncNow() {
+    sessyncNowBusy = true;
+    try {
+      await sessyncNow();
+      flash("Sync started — pulling then pushing via pi-hub.");
+      sessync = await getSessyncStatus();
+    } catch (e) {
+      flash(`Sync failed to start: ${errText(e)}`, true);
+    } finally {
+      sessyncNowBusy = false;
+    }
+  }
+
+  async function onSessyncCancel() {
+    sessyncCancelBusy = true;
+    try {
+      await sessyncCancel();
+      flash("Sync cancellation requested.");
+    } catch (e) {
+      flash(`Cancel failed: ${errText(e)}`, true);
+    } finally {
+      sessyncCancelBusy = false;
+    }
+  }
+
+  function onSessyncNote(text: string, isError = false) {
+    flash(text, isError);
+  }
+
+  // Esc cancels an in-flight sync (mockup: “Esc also cancels”).
+  function onWindowKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape" && sessyncSyncing) {
+      e.preventDefault();
+      onSessyncCancel();
+    }
+  }
 
   // ── Actions ────────────────────────────────────────────────
   async function onToggleService(id: ServiceId) {
@@ -455,7 +538,7 @@
   }
 </script>
 
-<svelte:window on:click={hideContextMenu} on:contextmenu={hideContextMenu} />
+<svelte:window on:click={hideContextMenu} on:contextmenu={hideContextMenu} on:keydown={onWindowKeydown} />
 
 <div id="root" class:maximized data-testid="app-root">
   <TitleBar />
@@ -492,10 +575,21 @@
                 recreate={recreate}
                 busyRefresh={refreshing}
                 busyPush={pushing}
+                dimOps={sessyncSyncing}
                 onRefresh={onRefreshSandbox}
                 onPushTokens={onPushTokens}
                 onRecreate={openRecreateConfirm}
               />
+              {#if sessync}
+                <SessionSyncCard
+                  status={sessync}
+                  busyNow={sessyncNowBusy}
+                  busyCancel={sessyncCancelBusy}
+                  onNote={onSessyncNote}
+                  onSyncNow={onSessyncNow}
+                  onCancel={onSessyncCancel}
+                />
+              {/if}
               <div class="page-note">
                 name is fixed (pi-ai, no rename control) · not created → chip
                 reads "not created" and Recreate takes the pure-create path

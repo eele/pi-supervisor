@@ -7,6 +7,8 @@
     recreate: RecreateState;
     busyRefresh?: boolean;
     busyPush?: boolean;
+    /** Session Sync in flight — mockup dims the whole ops row. */
+    dimOps?: boolean;
     onRefresh: () => void;
     onPushTokens: () => void;
     onRecreate: () => void;
@@ -16,6 +18,7 @@
     recreate,
     busyRefresh = false,
     busyPush = false,
+    dimOps = false,
     onRefresh,
     onPushTokens,
     onRecreate,
@@ -61,15 +64,15 @@
   {#if recreate.active}
     <StepTicker steps={recreate.steps} />
   {:else}
-    <div class="sandbox-actions">
-      <button class="btn" disabled={busyRefresh} onclick={onRefresh} data-testid="btn-refresh">
+    <div class="sandbox-actions" class:dimmed={dimOps} data-testid="sandbox-actions">
+      <button class="btn" disabled={busyRefresh || dimOps} onclick={onRefresh} data-testid="btn-refresh">
         Refresh
       </button>
-      <button class="btn" disabled={busyPush} onclick={onPushTokens} data-testid="btn-push-tokens">
+      <button class="btn" disabled={busyPush || dimOps} onclick={onPushTokens} data-testid="btn-push-tokens">
         Push Tokens
       </button>
       <span class="spacer"></span>
-      <button class="btn btn-primary" onclick={onRecreate} data-testid="btn-recreate">
+      <button class="btn btn-primary" disabled={dimOps} onclick={onRecreate} data-testid="btn-recreate">
         Recreate
       </button>
     </div>
@@ -87,5 +90,9 @@
   }
   .v-note {
     color: var(--muted);
+  }
+  /* mockup state 2: ops row dimmed while a sync is in flight */
+  .sandbox-actions.dimmed {
+    opacity: 0.45;
   }
 </style>

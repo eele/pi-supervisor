@@ -225,7 +225,10 @@ fn main() {
             commands::set_autostart,
             commands::disable_legacy_startup,
             commands::get_ps_ops,
-            commands::get_ps_op_detail
+            commands::get_ps_op_detail,
+            commands::get_sessync_status,
+            commands::sessync_now,
+            commands::sessync_cancel
         ])
         // Red traffic-light / OS close → hide to tray; only tray Exit quits.
         .on_window_event(|window, event| {

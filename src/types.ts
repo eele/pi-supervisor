@@ -1,5 +1,5 @@
 /** Service identifiers known to the supervisor. */
-export type ServiceId = "pageant" | "bridge" | "notify" | "hostps";
+export type ServiceId = "pageant" | "bridge" | "notify" | "hostps" | "sessync";
 
 export type ServiceState = "running" | "starting" | "stopped" | "failed";
 
@@ -93,4 +93,44 @@ export interface PsOpFull {
 export interface PsOpsPage {
   total: number;
   rows: PsOpRow[];
+}
+
+/* ─── Session Sync (pi-hub) card ────────────────────────────── */
+/** Display-ready snapshot from `get_sessync_status` (camelCase serde). */
+export interface SessyncStatus {
+  /** "running" | "stopped" | "failed" — service-level state. */
+  service: string;
+  serviceMsg: string;
+  /** off | no-token | idle | pull | push | failed */
+  mode: string;
+  /** Header chip: "Synced" | "Syncing" | "Sync failed" | … */
+  chip: string;
+  /** Header right caption, e.g. "nookhub → pi.byte.art". */
+  caption: string;
+  cancelled: boolean;
+  pct: number;
+  /** In-flight leg label, e.g. "pull 12 of 29". */
+  phase: string;
+  /** "1.9 MB / 4.1 MB · 512 KB/s · 12 of 29 files · elapsed 4 s" */
+  humanLine: string;
+  /** Live wire line (PROGRESS … / DONE …), mono strip. */
+  protoLine: string;
+  filesDone: number;
+  filesTotal: number;
+  bytesDone: number;
+  bytesTotal: number;
+  rateBps: number;
+  elapsedS: number;
+  lastOk: boolean;
+  lastAtMs: number;
+  lastSummary: string;
+  lastProtocol: string;
+  errHuman: string;
+  errEvidence: string;
+  details: string[];
+  tokenPresent: boolean;
+  trackedFiles: number;
+  trackedBytes: number;
+  nodeName: string;
+  hubUrl: string;
 }

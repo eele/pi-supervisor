@@ -9,10 +9,18 @@
 //! FILE — the whole powertoast here-string injection surface (backtick /
 //! $ expansion corrupting XML) is designed out: user text never reaches a
 //! command line, only the fixed file path we control.
+//!
+//! ACCEPT-THEN-RENDER: POST /notify answers 200 as soon as the JSON is
+//! valid; the toast itself is rendered by a queued worker thread. A cold
+//! PowerShell render costs 0.7–20 s, while the sandbox client times out at
+//! 5 s — answering synchronously made delivered toasts report as
+//! “推送失败” (the intermittent failure this replaced). 200 now means
+//! QUEUED; render failures are logged to stderr, never surfaced as HTTP
+//! errors. Malformed requests still answer 400 synchronously.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, OnceLock};
 
 use crate::util::{run_cmd, Flag};
 
@@ -150,16 +158,45 @@ fn handle_notify(sock: &mut TcpStream, body: &[u8]) {
     }
 
     let xml = build_toast_xml(&title, &message);
-    match show_toast(&xml) {
-        Ok(()) => {
-            let out = serde_json::json!({"ok": true, "title": title, "message": message});
-            send_json(sock, 200, &out.to_string());
+    // Answer FIRST (contract change, see module docs), then queue the
+    // render. Body shape kept for any client that peeks at it.
+    let out = serde_json::json!({"ok": true, "queued": true, "title": title, "message": message});
+    send_json(sock, 200, &out.to_string());
+    match renderer_tx() {
+        Some(tx) => {
+            if tx.send(xml).is_err() {
+                eprintln!("[notify] toast dropped: renderer thread is gone");
+            }
         }
-        Err(e) => {
-            let out = serde_json::json!({"ok": false, "error": format!("推送失败: {e}")});
-            send_json(sock, 500, &out.to_string());
-        }
+        None => eprintln!("[notify] toast dropped: renderer thread could not start"),
     }
+}
+
+/// One FIFO renderer thread for the whole process: toasts keep their
+/// arrival order, a burst never forks an army of powershells, and a spawn
+/// failure is visible on stderr instead of silently swallowing the toast.
+fn renderer_tx() -> Option<&'static mpsc::Sender<String>> {
+    static TX: OnceLock<Option<mpsc::Sender<String>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<String>();
+        match std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .name("notify-render".into())
+            .spawn(move || {
+                while let Ok(xml) = rx.recv() {
+                    if let Err(e) = show_toast(&xml) {
+                        eprintln!("[notify] toast render failed: {e}");
+                    }
+                }
+            }) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                eprintln!("[notify] cannot start toast renderer: {e}");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 /// XML-escape text for a standard XML text node.
