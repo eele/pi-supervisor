@@ -42,6 +42,11 @@ pub fn run(listener: TcpListener, stop: Arc<Flag>) {
         }
         match listener.accept() {
             Ok((sock, _)) => {
+                // Windows: accepted sockets inherit the listener's nonblocking
+                // mode (bridge.rs precedent). Bodies larger than the BufReader
+                // fill would then hit WouldBlock and be truncated — notify
+                // payloads are tiny today, but the discipline is the fix.
+                let _ = sock.set_nonblocking(false);
                 let spawn = std::thread::Builder::new()
                     .stack_size(2 * 1024 * 1024)
                     .spawn(move || {

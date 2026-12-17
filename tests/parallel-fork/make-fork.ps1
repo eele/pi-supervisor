@@ -23,8 +23,11 @@ $robocopy = "$env:SystemRoot\System32\Robocopy.exe"
 if (-not (Test-Path -LiteralPath $robocopy)) { $robocopy = 'robocopy' }
 # robocopy exit codes < 8 are success; mirror source trees, keep the fork's
 # own target/ + .pisu/ + node_modules untouched (they are not in the source).
-foreach ($dir in @('src-tauri', 'src', 'tests', 'scripts', 'e2e-real')) {
+foreach ($dir in @('src-tauri', 'src', 'dist', 'tests', 'scripts', 'e2e-real')) {
     $from = Join-Path $RepoRoot $dir
+    if ($dir -eq 'dist' -and -not (Test-Path -LiteralPath $from)) {
+        Write-Warning "repo has no dist/ — run npm run build first: the fork would embed a stale UI"
+    }
     if (Test-Path -LiteralPath $from) {
         & $robocopy $from (Join-Path $ForkDir $dir) /E /XD target node_modules .pisu `
             /XF build.log build.exit test.log test.exit fork.pid /NFL /NDL /NJH /NJS |
@@ -67,5 +70,24 @@ try {
         throw 'fork-isolation.patch neither applies nor reverses: the fork tree drifted, inspect by hand'
     }
 } finally { Pop-Location }
+
+# Defense-in-depth: a corrupt config.json silently falls back to defaults,
+# and the shipped defaults are LIVE-shaped (hub_url = https://pi.byte.art,
+# upstream on). That once made a fork pull 783 MB from the real hub. Hard-
+# code the fork's compiled-in fallback to its own self-loop listener so a
+# broken/excluded config can never reach production.
+$cfgrs = Join-Path $ForkDir 'src-tauri\src\config.rs'
+if (Test-Path -LiteralPath $cfgrs) {
+    $t = Get-Content -LiteralPath $cfgrs -Raw
+    if ($t -match '"https://pi\.byte\.art"\.into\(\)') {
+        $t = $t -replace '"https://pi\.byte\.art"\.into\(\)', '"http://127.0.0.1:60099".into()'
+        # keep the unit test honest about what it is asserting now
+        $t = $t -replace 'assert_eq!\(cfg\.sessync\.hub_url, "https://pi\.byte\.art"\);', 'assert_eq!(cfg.sessync.hub_url, "http://127.0.0.1:60099");'
+        # PS 5.1 Set-Content -Encoding UTF8 would add a BOM rustc may choke
+        # on — write bytes directly (UTF-8 no BOM, same as cargo's own files).
+        [IO.File]::WriteAllText($cfgrs, $t, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host 'fork sessync default hub pinned to self-loop (60099)'
+    }
+}
 
 Write-Host "fork ready: $ForkDir  (next: build-fork.ps1)"

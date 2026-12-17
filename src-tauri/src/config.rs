@@ -236,13 +236,27 @@ pub fn load_ex() -> (AppConfig, bool) {
     let path = config_path();
     match fs::read_to_string(&path) {
         Err(_) => return (AppConfig::default(), false), // absent file: fresh install
-        Ok(data) => match serde_json::from_str::<AppConfig>(&data) {
-            Ok(cfg) => (cfg, false),
-            Err(e) => {
-                eprintln!("[pi-supervisor] config.json corrupt ({e}), falling back to defaults");
-                (AppConfig::default(), true)
+        Ok(data) => {
+            // PowerShell 5.1 / Notepad write UTF-8 WITH BOM; serde_json
+            // chokes on it and a silent fallback to defaults once sent a
+            // test fork syncing against the REAL hub (defaults are live-
+            // shaped). Accept the BOM; never treat a parse failure as fresh.
+            let data = data.strip_prefix('\u{feff}').unwrap_or(&data).to_string();
+            match serde_json::from_str::<AppConfig>(&data) {
+                Ok(cfg) => (cfg, false),
+                Err(e) => {
+                    // Preserve the broken file (a save() would silently
+                    // clobber it on the first UI tweak) and shout.
+                    let bak = path.with_extension("json.corrupt");
+                    let _ = fs::rename(&path, &bak);
+                    eprintln!(
+                        "[pi-supervisor] config.json corrupt ({e}), falling back to defaults; original kept at {}",
+                        bak.display()
+                    );
+                    (AppConfig::default(), true)
+                }
             }
-        },
+        }
     }
 }
 

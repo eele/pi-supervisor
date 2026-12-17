@@ -296,7 +296,12 @@ pub fn snap_cfg(st: &AppState) -> HubCfg {
     let c = &cfg.sessync;
     let home = home_dir();
     let dir = if c.data_dir.is_empty() {
-        home.join(".pi-su").join("sessions")
+        // Same isolation contract as the fork harness's psaudit patch:
+        // PI_SU_HOME relocates ~/.pi-su data (run-fork.ps1 sets it; the
+        // live instance never does). Without this a misconfigured fork
+        // once pulled 783 MB of production shared/ into the REAL
+        // ~/.pi-su/sessions.
+        su_home().join("sessions")
     } else {
         PathBuf::from(&c.data_dir)
     };
@@ -327,6 +332,12 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+fn su_home() -> PathBuf {
+    std::env::var_os("PI_SU_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".pi-su"))
+}
+
 // ── listener: pi-hub v3 over :port ──────────────────────────────────
 
 pub fn bind(port: u16) -> Result<TcpListener, String> {
@@ -344,6 +355,10 @@ pub fn run(listener: TcpListener, hub: Arc<Hub>, stop: Arc<Flag>) {
         }
         match listener.accept() {
             Ok((sock, _)) => {
+                // Windows: accepted sockets inherit the listener's nonblocking
+                // mode (bridge.rs precedent) — body reads past the first fill
+                // would fail WouldBlock and truncate large PUTs.
+                let _ = sock.set_nonblocking(false);
                 let hub = hub.clone();
                 let _ = std::thread::Builder::new()
                     .stack_size(2 * 1024 * 1024)
@@ -414,6 +429,16 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
         })
         .unwrap_or(0);
 
+    // pi-hub's single auth exception: GET /healthz is auth-free liveness.
+    if method == "get" && target.split_once('?').map_or(target, |(p, _)| p) == "/healthz" {
+        return respond(
+            &mut br,
+            200,
+            "application/json",
+            r#"{"ok":true,"service":"pi-supervisor-session-hub"}"#.as_bytes(),
+        );
+    }
+
     // auth: pi-hub parity — Bearer exact token, 401 {"error":"unauthorized"}
     let auth_ok = head_s
         .lines()
@@ -467,12 +492,6 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
     }
 
     match (method, path.as_str()) {
-        ("get", "/healthz") => respond(
-            &mut br,
-            200,
-            "application/json",
-            r#"{"ok":true,"service":"pi-supervisor-session-hub"}"#.as_bytes(),
-        ),
         ("get", p) if p.starts_with("/v1/sessions/blob/") => {
             let rel = match sanitize(&pct_decode_rel(path_raw)) {
                 Some(r) => r,
@@ -659,11 +678,12 @@ fn put_blob(br: &mut BufReader<TcpStream>, hub: &Hub, rel: &str, len: u64) {
         );
     }
     // merge sandboxes/<node>/<rel> → shared/<rel>; larger-or-equal wins
-    // (pi-hub parity: `size >= cur`).
+    // (pi-hub parity: `segs.slice(2)` — BOTH the sandboxes root and the node
+    // segment are stripped; `size >= cur`).
     let segs: Vec<&str> = rel.split('/').collect();
     if segs[0] == "sandboxes" && segs.len() > 2 {
         let mut shared = hub.dir.join("shared");
-        for s in &segs[1..] {
+        for s in &segs[2..] {
             shared = shared.join(s);
         }
         let cur = fs::metadata(&shared).map(|m| m.len()).unwrap_or(0);
@@ -900,20 +920,21 @@ fn do_sync(st: &Arc<AppState>, agent: &ureq::Agent, cancel: &Flag) -> Result<Rep
             if !rel.ends_with(".jsonl") {
                 continue;
             }
-            if rel.split('/').next().unwrap_or("") != cfg.node {
-                continue; // only our own namespace
-            }
+            // Relay EVERY sandbox namespace that landed here: the two-tier
+            // chain's whole point is forwarding sandboxes/<ns>/<rel> to
+            // k3s, which re-merges it into shared/<rel> itself. Filtering
+            // to our own node name would strand every sandbox's files.
             if state.pushed.get(&rel).copied() == Some(size) {
                 continue; // unchanged since last push
             }
             // Echo guard: hub shared/<rest> is already at exactly this size
             // (we just pulled it, or another node pushed the identical
             // blob) — remember and skip so we never bounce it back up.
-            let rest = match rel.strip_prefix(&format!("{}/", cfg.node)) {
-                Some(r) => r.to_string(),
+            let rest = match rel.find('/') {
+                Some(i) => &rel[i + 1..],
                 None => continue,
             };
-            if state.hub.get(&rest).copied() == Some(size) {
+            if state.hub.get(rest).copied() == Some(size) {
                 state.pushed.insert(rel.clone(), size);
                 continue;
             }

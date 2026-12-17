@@ -8,8 +8,18 @@
     "bridge": false,
     "notify": false,
     "hostps": true,
+    "sessync": true,
     "hostps_sse": "auto",
     "hostps_port": 37099
+  },
+  "sessync": {
+    "port": 60099,
+    "hub_url": "http://127.0.0.1:60098",
+    "node_name": "fork-e2e",
+    "upstream_enabled": true,
+    "data_dir": "C:\\Users\\ele\\Tea\\pi-supervisor-test\\hubdata",
+    "push_debounce_secs": 30,
+    "sync_interval_secs": 3600
   },
   "window": null
 }
