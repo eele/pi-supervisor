@@ -316,6 +316,11 @@ pub fn stop_sessync(st: &Arc<AppState>) -> Result<(), String> {
     };
     if let Some(f) = stop {
         f.set(false);
+        // The session hub's listener blocks in accept() now (no 80 ms poll —
+        // see sessync::wake for why), so clearing the flag alone cannot get it
+        // back: dial the port and the loop re-reads the flag. Done after the
+        // clear so the wake connection is never serviced.
+        sessync::wake(sessync::snap_cfg(st).port);
     }
     if let Some(h) = handle {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

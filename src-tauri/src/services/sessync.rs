@@ -377,19 +377,38 @@ pub fn bind(port: u16) -> Result<TcpListener, String> {
         .map_err(|e| format!("cannot bind port {port} ({e}) — session hub already running?"))
 }
 
+/// Wake a `run()` parked in a blocking `accept()`: dial the port, let that
+/// connection unblock the loop so it can re-read the flag. std has no
+/// poll/select for a listener, and the `WouldBlock` + `sleep(80ms)` poll this
+/// replaces made every request that landed during a sleep wait for it: on a
+/// pull loop (one connection per file, `Connection: close`) that measured a
+/// 72–81 ms TTFB floor against a 4–6 ms connect — even on `/healthz`, which
+/// never touches the disk — i.e. ~82 s of the 107 s a full 1 027-file session
+/// pull took, and it is the reason concurrent clients (which get accepted in
+/// one batch) were 6× faster than serial ones. The dial is a no-op if the
+/// listener is already gone; the accepted socket reads an empty request and
+/// `handle_conn` returns.
+pub fn wake(port: u16) {
+    let _ = TcpStream::connect(("127.0.0.1", port));
+}
+
 pub fn run(listener: TcpListener, hub: Arc<Hub>, stop: Arc<Flag>) {
-    let _ = listener.set_nonblocking(true);
+    // Blocking accept; the stop path dials the port (see `wake`). An idle
+    // listener parks in the kernel instead of waking 12×/s, and a connection
+    // is accepted the moment it lands.
+    let _ = listener.set_nonblocking(false);
     loop {
-        // Checked at the TOP (see notify.rs: an idle WouldBlock cycle would
-        // never reach the error arm and stop_listener's join would hang).
+        // Checked at the TOP (see notify.rs: an idle cycle would never reach
+        // the error arm and stop_listener's join would hang).
         if !stop.get() {
             return;
         }
         match listener.accept() {
             Ok((sock, _)) => {
-                // Windows: accepted sockets inherit the listener's nonblocking
-                // mode (bridge.rs precedent) — body reads past the first fill
-                // would fail WouldBlock and truncate large PUTs.
+                // Windows: accepted sockets inherit the listener's mode
+                // (bridge.rs precedent). The listener is blocking now, but
+                // clearing it here is what keeps body reads past the first
+                // fill from failing WouldBlock and truncating large PUTs.
                 let _ = sock.set_nonblocking(false);
                 let hub = hub.clone();
                 let _ = std::thread::Builder::new()
@@ -400,11 +419,16 @@ pub fn run(listener: TcpListener, hub: Arc<Hub>, stop: Arc<Flag>) {
                         });
                     });
             }
+            // Only reachable if something forced the listener back to
+            // nonblocking. Never spin: park briefly and re-check the flag.
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(5));
             }
-            Err(_) if stop.get() => return,
-            Err(_) => {}
+            Err(_) if !stop.get() => return,
+            // accept() failed while still supposed to be running (EMFILE,
+            // a listen-backlog error, a socket torn between bind and accept):
+            // the old loop spun on this. Park instead.
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
 }
@@ -413,6 +437,9 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
     let idle = hub.idle;
     let _ = sock.set_read_timeout(Some(idle));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
+    // The request head is read one byte at a time and small responses are a
+    // single write; Nagle would hold each of them for a round trip.
+    let _ = sock.set_nodelay(true);
     let mut br = BufReader::new(sock);
 
     // request head, cap 64 KB (same discipline as notify.rs)
@@ -636,8 +663,17 @@ fn respond(br: &mut BufReader<TcpStream>, status: u16, ctype: &str, body: &[u8])
     let _ = sock.flush();
 }
 
+/// Streamed, not `fs::read`-then-`write_all`. Reading the whole blob first
+/// put the disk seek inside the client's TTFB (44 ms on a 30 MB jsonl) and
+/// allocated `max_blob_mb` — 64 MB by default — per concurrent GET, which a
+/// parallel pull client (the sandbox asks for 12 at a time) multiplies by 12
+/// on the machine running the desktop app. The 256 KiB window keeps the first
+/// byte immediate and the footprint flat; `Content-Length` is the file size
+/// either way, and the socket's 60 s write timeout is what ends a stalled
+/// reader (a short write returns an error, the client just sees a closed
+/// connection, same as before).
 fn send_blob(br: &mut BufReader<TcpStream>, file: &Path) {
-    let Ok(data) = fs::read(file) else {
+    let Ok(mut f) = fs::File::open(file) else {
         return respond(
             br,
             404,
@@ -645,13 +681,34 @@ fn send_blob(br: &mut BufReader<TcpStream>, file: &Path) {
             r#"{"error":"not found"}"#.as_bytes(),
         );
     };
+    let len = match f.metadata() {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return respond(
+            br,
+            404,
+            "application/json",
+            r#"{"error":"not found"}"#.as_bytes(),
+        ),
+    };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        data.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
     );
     let sock = br.get_mut();
-    let _ = sock.write_all(head.as_bytes());
-    let _ = sock.write_all(&data);
+    if sock.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if sock.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
     let _ = sock.flush();
 }
 
@@ -1766,6 +1823,94 @@ mod tests {
         fn blob(&self, rel: &str) -> PathBuf {
             self.dir.join(rel)
         }
+    }
+
+    impl Drop for HubTest {
+        fn drop(&mut self) {
+            // `run()` parks in a blocking accept() now, so asking it to stop
+            // is not enough — dial the port to send it through the loop, where
+            // it re-reads the flag and returns.
+            self.stop.set(false);
+            wake(self.addr.port());
+        }
+    }
+
+    /// The accept path must not add a fixed latency floor (2026-12-19 perf
+    /// work: a `WouldBlock` + `sleep(80ms)` accept poll made every request that
+    /// landed during a sleep wait for it, which is how a full session pull ran
+    /// at 7 MB/s on a link that does 20-30 MB/s per stream). Three requests on
+    /// three fresh connections, hub idle in between: the old poll cost ~80 ms
+    /// each, blocking accept costs milliseconds.
+    #[test]
+    fn idle_accept_adds_no_fixed_latency() {
+        let h = HubTest::start("latency", 1024 * 1024, Duration::from_secs(5));
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            let mut s = TcpStream::connect(h.addr).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(s, "GET /healthz HTTP/1.1\r\nHost: hub\r\nConnection: close\r\n\r\n").unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).expect("read");
+            assert!(
+                String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"),
+                "healthz must answer"
+            );
+        }
+        let took = t0.elapsed();
+        assert!(
+            took < Duration::from_millis(200),
+            "3 idle round trips took {took:?} — the accept loop is polling again"
+        );
+        h.stop.set(false);
+        let _ = fs::remove_dir_all(&h.dir);
+    }
+
+    /// The other half of the same change: `run()` now parks in a blocking
+    /// accept(), so clearing the flag is not enough — `stop_sessync` dials the
+    /// port to push the loop through its flag check. Without that wake the
+    /// supervisor's 5 s bounded wait would expire on every Stop and leave the
+    /// port bound. Mirrors the exact order of `supervisor::stop_sessync`.
+    #[test]
+    fn stop_plus_wake_releases_the_listener_thread() {
+        let dir = std::env::temp_dir().join(format!("pisu-hub-stopwake-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".token"), b"hub-test-token\n").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hub = Arc::new(Hub {
+            dir: dir.clone(),
+            token_file: dir.join(".token"),
+            max_blob: 1024 * 1024,
+            idle: Duration::from_secs(5),
+            tx: Mutex::new(None),
+        });
+        let stop = Arc::new(Flag::new(true));
+        let (l, h, s) = (listener, hub, stop.clone());
+        let t = std::thread::spawn(move || run(l, h, s));
+        std::thread::sleep(Duration::from_millis(150)); // park it inside accept()
+        stop.set(false);
+        wake(port);
+        // is_finished() polling, never join(): a broken stop must fail the
+        // assertion, not hang the suite.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !t.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            t.is_finished(),
+            "listener still parked in accept() after stop + wake"
+        );
+        // And the port must actually be free again — that is what Stop means
+        // to the user (Start on the next click would otherwise fail with
+        // "cannot bind port … session hub already running?").
+        drop(t);
+        let again = TcpListener::bind(("127.0.0.1", port));
+        assert!(
+            again.is_ok(),
+            "port {port} still held after stop + wake: {:?}",
+            again.err()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     enum PutKind {
