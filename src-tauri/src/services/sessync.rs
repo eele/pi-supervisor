@@ -9,7 +9,11 @@
 //!   GET  /healthz                        → {"ok":true,...}
 //!   GET  /v1/sessions/tree?prefix=<p>    → {"entries":[{path,size,mtime}],…}
 //!   GET  /v1/sessions/blob/<path>        → octet-stream
-//!   PUT  /v1/sessions/blob/<path>        → {"ok":true,...}   (≤64 MB)
+//!   PUT  /v1/sessions/blob/<path>        → {"ok":true,...}
+//!        ceiling = `sessync.max_blob_mb` (default 64 MB, pi-hub parity).
+//!        413 above the ceiling, 400 when the client closes mid-body, 408
+//!        when the body stalls — see read_body_to_file for why those three
+//!        must not share one message.
 //!
 //! Bearer auth, token = %USERPROFILE%\.pi-hub\token read per connection
 //! (rotating the file needs no restart — pi-hub parity).
@@ -39,8 +43,15 @@ use crate::state::AppState;
 use crate::util::Flag;
 
 pub const DEFAULT_PORT: u16 = 60030;
-/// pi-hub parity: 64 MB per blob, 20 000 tree entries, 32 path segments.
-const MAX_BLOB: u64 = 64 * 1024 * 1024;
+/// pi-hub parity defaults: 64 MB per blob, 20 000 tree entries, 32 path
+/// segments. The blob ceiling is only a *default* now (config
+/// `max_blob_mb`): a session that outgrows it should stop syncing and say
+/// so loudly, which is an operator decision — never a compiled-in cliff.
+const DEFAULT_MAX_BLOB: u64 = 64 * 1024 * 1024;
+const DEFAULT_BODY_IDLE: Duration = Duration::from_secs(30);
+/// A rejected request's body gets this much reading, no more: a 401/404
+/// must not let a stalled client pin one hub thread indefinitely.
+const DRAIN_BUDGET: Duration = Duration::from_secs(10);
 const TREE_CAP: usize = 20_000;
 /// First upstream attempt after boot — gives the sandbox time to come up
 /// and push, so the first pass has something to say.
@@ -264,10 +275,27 @@ pub enum EngineMsg {
 pub struct Hub {
     pub dir: PathBuf,
     pub token_file: PathBuf,
+    /// Per-blob PUT ceiling in bytes (config `max_blob_mb`).
+    pub max_blob: u64,
+    /// Longest tolerable gap between body bytes.
+    pub idle: Duration,
     pub tx: Mutex<Option<Sender<EngineMsg>>>,
 }
 
 impl Hub {
+    /// Storage + token, no listener: the engine's read-only probe view of
+    /// the same directory (and what the unit tests build). Limits fall back
+    /// to the pi-hub parity defaults.
+    fn view(dir: PathBuf, token_file: PathBuf) -> Hub {
+        Hub {
+            dir,
+            token_file,
+            max_blob: DEFAULT_MAX_BLOB,
+            idle: DEFAULT_BODY_IDLE,
+            tx: Mutex::new(None),
+        }
+    }
+
     pub fn token(&self) -> Option<String> {
         let raw = fs::read_to_string(&self.token_file).ok()?;
         let t = raw.lines().next().unwrap_or("").trim().to_string();
@@ -289,6 +317,8 @@ pub struct HubCfg {
     pub upstream: bool,
     pub debounce: Duration,
     pub interval: Duration,
+    pub max_blob: u64,
+    pub idle: Duration,
 }
 
 pub fn snap_cfg(st: &AppState) -> HubCfg {
@@ -323,6 +353,8 @@ pub fn snap_cfg(st: &AppState) -> HubCfg {
         upstream: c.upstream_enabled,
         debounce: Duration::from_secs(c.push_debounce_secs.max(5)),
         interval: Duration::from_secs(c.sync_interval_secs.max(30)),
+        max_blob: c.max_blob_bytes(),
+        idle: c.body_idle(),
     }
 }
 
@@ -378,7 +410,8 @@ pub fn run(listener: TcpListener, hub: Arc<Hub>, stop: Arc<Flag>) {
 }
 
 fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
+    let idle = hub.idle;
+    let _ = sock.set_read_timeout(Some(idle));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
     let mut br = BufReader::new(sock);
 
@@ -454,7 +487,7 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
     if !auth_ok {
         // Drain the body so the client never sees an RST mid-write (the
         // UND_ERR_SOCKET class of failure).
-        drain(&mut br, content_len);
+        drain(&mut br, content_len, DRAIN_BUDGET);
         return respond(
             &mut br,
             401,
@@ -510,7 +543,7 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
             let rel = match sanitize(&pct_decode_rel(path_raw)) {
                 Some(r) => r,
                 None => {
-                    drain(&mut br, content_len);
+                    drain(&mut br, content_len, DRAIN_BUDGET);
                     return respond(
                         &mut br,
                         400,
@@ -519,14 +552,10 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
                     );
                 }
             };
-            if content_len > MAX_BLOB {
-                drain(&mut br, content_len);
-                return respond(
-                    &mut br,
-                    413,
-                    "application/json",
-                    r#"{"error":"too large (max 64MB)"}"#.as_bytes(),
-                );
+            if content_len > hub.max_blob {
+                drain(&mut br, content_len, DRAIN_BUDGET);
+                let msg = format!(r#"{{"error":"too large (max {})"}}"#, max_label(hub.max_blob));
+                return respond(&mut br, 413, "application/json", msg.as_bytes());
             }
             put_blob(&mut br, &hub, &rel, content_len);
         }
@@ -537,7 +566,7 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
             r#"{"ok":true,"service":"session-hub"}"#.as_bytes(),
         ),
         _ => {
-            drain(&mut br, content_len);
+            drain(&mut br, content_len, DRAIN_BUDGET);
             respond(
                 &mut br,
                 404,
@@ -556,15 +585,33 @@ fn pct_decode_rel(raw: &str) -> String {
     }
 }
 
-fn drain(br: &mut BufReader<TcpStream>, len: u64) {
+/// Skip a body we are not going to store, so the client never sees an RST
+/// mid-write. Bounded by `budget`: giving up here only ever truncates a
+/// request we already rejected.
+fn drain(br: &mut BufReader<TcpStream>, len: u64, budget: Duration) {
     let mut left = len;
     let mut buf = [0u8; 8192];
+    let start = Instant::now();
     while left > 0 {
         let n = buf.len().min(left as usize);
         match br.read(&mut buf[..n]) {
             Ok(0) | Err(_) => break,
             Ok(k) => left -= k as u64,
         }
+        if start.elapsed() >= budget {
+            break;
+        }
+    }
+}
+
+/// "64MB" for a whole-mebibyte ceiling (pi-hub's wording), else the same
+/// human units the status card uses.
+fn max_label(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes > 0 && bytes % MB == 0 {
+        format!("{}MB", bytes / MB)
+    } else {
+        fmt_bytes(bytes)
     }
 }
 
@@ -574,6 +621,7 @@ fn respond(br: &mut BufReader<TcpStream>, status: u16, ctype: &str, body: &[u8])
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         _ => "Error",
@@ -607,7 +655,96 @@ fn send_blob(br: &mut BufReader<TcpStream>, file: &Path) {
     let _ = sock.flush();
 }
 
-/// Stream the PUT body to a temp file (never one 64 MB buffer on the
+/// Why a PUT body stopped short of `Content-Length`. The three cases used
+/// to collapse into one 500 `{"error":"body truncated"}`, which is how the
+/// 2026-12-18 incident was misread as a "1 MiB upload limit".
+#[derive(Debug)]
+enum BodyErr {
+    /// Client hung up mid-body (real EOF): the sync script's own bug.
+    Eof(u64),
+    /// No byte for a whole `idle` window: a stalled or zombied writer.
+    Idle(u64),
+    /// Reset / abort, or the temp file refused the bytes.
+    Io(u64),
+}
+
+/// (status, json) for a short body. Split out so the classification is
+/// unit-testable without a socket.
+fn body_err_reply(e: &BodyErr, len: u64, idle: Duration) -> (u16, String) {
+    match e {
+        BodyErr::Eof(got) => (
+            400,
+            format!(
+                r#"{{"error":"incomplete body: connection closed after {got} of {len} bytes"}}"#
+            ),
+        ),
+        BodyErr::Idle(got) => (
+            408,
+            format!(
+                r#"{{"error":"body stalled: {got} of {len} bytes, nothing for {}s"}}"#,
+                idle.as_secs()
+            ),
+        ),
+        BodyErr::Io(got) => (
+            400,
+            format!(r#"{{"error":"body read failed after {got} of {len} bytes"}}"#),
+        ),
+    }
+}
+
+/// Read exactly `len` bytes of request body into `file`.
+///
+/// This loop's predecessor caused the 2026-12-18 "1 MiB blob limit": the
+/// accepted socket had inherited the listener's NONBLOCKING mode (Windows
+/// does that), so `read` answered `WouldBlock` as soon as the TCP queue ran
+/// dry, and `Ok(0) | Err(_) => break` reported that as "client died" —
+/// 500 `body truncated`. Bodies small enough to sit in the receive buffer
+/// whole never met an empty queue, which is what made it look like a hard
+/// 1 MiB ceiling. `run()` now forces blocking accepts; this loop refuses to
+/// repeat the misclassification as well: `WouldBlock`/`Interrupted`/a socket
+/// timeout are *waiting*, not failure, and only the idle budget or a real
+/// EOF/reset ends the read — each with its own status and text.
+fn read_body_to_file<R: Read>(
+    br: &mut R,
+    len: u64,
+    file: &mut fs::File,
+    idle: Duration,
+) -> Result<u64, BodyErr> {
+    let mut left = len;
+    let mut size = 0u64;
+    let mut buf = [0u8; 16 * 1024];
+    let mut last_byte = Instant::now();
+    while left > 0 {
+        let n = buf.len().min(left as usize);
+        match br.read(&mut buf[..n]) {
+            Ok(0) => return Err(BodyErr::Eof(size)),
+            Ok(k) => {
+                if file.write_all(&buf[..k]).is_err() {
+                    return Err(BodyErr::Io(size));
+                }
+                size += k as u64;
+                left -= k as u64;
+                last_byte = Instant::now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Nothing queued *yet*. Park briefly rather than spin a
+                // core, and let the idle budget below decide.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // A blocking socket's set_read_timeout lands here; it means
+            // "nothing yet", so it is judged by the idle budget only.
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => return Err(BodyErr::Io(size)),
+        }
+        if last_byte.elapsed() >= idle {
+            return Err(BodyErr::Idle(size));
+        }
+    }
+    Ok(size)
+}
+
+/// Stream the PUT body to a temp file (never one max-blob buffer on the
 /// request thread), land it atomically, then run pi-hub's shared-merge.
 fn put_blob(br: &mut BufReader<TcpStream>, hub: &Hub, rel: &str, len: u64) {
     if fs::create_dir_all(&hub.dir).is_err() {
@@ -627,7 +764,7 @@ fn put_blob(br: &mut BufReader<TcpStream>, hub: &Hub, rel: &str, len: u64) {
     let mut file = match fs::File::create(&tmp) {
         Ok(f) => f,
         Err(_) => {
-            drain(br, len);
+            drain(br, len, DRAIN_BUDGET);
             return respond(
                 br,
                 500,
@@ -636,34 +773,18 @@ fn put_blob(br: &mut BufReader<TcpStream>, hub: &Hub, rel: &str, len: u64) {
             );
         }
     };
-    let mut left = len;
-    let mut size = 0u64;
-    let mut buf = [0u8; 16 * 1024];
-    while left > 0 {
-        let n = buf.len().min(left as usize);
-        match br.read(&mut buf[..n]) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => {
-                if file.write_all(&buf[..k]).is_err() {
-                    break;
-                }
-                size += k as u64;
-                left -= k as u64;
-            }
-        }
-    }
+    let read = read_body_to_file(br, len, &mut file, hub.idle);
     let _ = file.flush();
     drop(file);
-    if left > 0 {
-        // Client died mid-body: same posture as pi-hub (500, nothing lands).
-        let _ = fs::remove_file(&tmp);
-        return respond(
-            br,
-            500,
-            "application/json",
-            r#"{"error":"body truncated"}"#.as_bytes(),
-        );
-    }
+    let size = match read {
+        Ok(n) => n,
+        Err(e) => {
+            // Nothing lands, and the client is told WHICH failure it is.
+            let _ = fs::remove_file(&tmp);
+            let (status, msg) = body_err_reply(&e, len, hub.idle);
+            return respond(br, status, "application/json", msg.as_bytes());
+        }
+    };
     let dest = hub.dir.join(rel);
     let landed = fs::create_dir_all(dest.parent().unwrap_or(&hub.dir))
         .and_then(|()| replace_file(&tmp, &dest))
@@ -842,7 +963,9 @@ fn backoff_for(failures: u32) -> Duration {
     Duration::from_secs(raw.min(MAX_BACKOFF))
 }
 
-fn walk_files(dir: &Path, rel: &str, out: &mut Vec<(String, u64)>, cap: usize) {
+/// Collect transferable files. `max` is the per-blob ceiling: an oversized
+/// file is skipped (the sync report says so) rather than poisoning a pass.
+fn walk_files(dir: &Path, rel: &str, out: &mut Vec<(String, u64)>, cap: usize, max: u64) {
     if out.len() >= cap {
         return;
     }
@@ -859,9 +982,9 @@ fn walk_files(dir: &Path, rel: &str, out: &mut Vec<(String, u64)>, cap: usize) {
             format!("{rel}/{name}")
         };
         if path.is_dir() {
-            walk_files(&path, &r, out, cap);
+            walk_files(&path, &r, out, cap, max);
         } else if let Ok(md) = fs::metadata(&path) {
-            if md.len() <= MAX_BLOB {
+            if md.len() <= max {
                 out.push((r, md.len()));
             }
         }
@@ -873,11 +996,7 @@ fn walk_files(dir: &Path, rel: &str, out: &mut Vec<(String, u64)>, cap: usize) {
 fn do_sync(st: &Arc<AppState>, agent: &ureq::Agent, cancel: &Flag) -> Result<Report, SyncFail> {
     let cfg = snap_cfg(st);
     let token = {
-        let probe = Hub {
-            dir: cfg.dir.clone(),
-            token_file: cfg.token_file.clone(),
-            tx: Mutex::new(None),
-        };
+        let probe = Hub::view(cfg.dir.clone(), cfg.token_file.clone());
         probe.token().ok_or(SyncFail {
             kind: "token",
             human: "No hub token".into(),
@@ -915,7 +1034,7 @@ fn do_sync(st: &Arc<AppState>, agent: &ureq::Agent, cancel: &Flag) -> Result<Rep
     let mut push_targets: Vec<(String, u64)> = Vec::new(); // (rel under sandboxes/, size)
     {
         let mut files = Vec::new();
-        walk_files(&cfg.dir.join("sandboxes"), "", &mut files, TREE_CAP);
+        walk_files(&cfg.dir.join("sandboxes"), "", &mut files, TREE_CAP, cfg.max_blob);
         for (rel, size) in files {
             if !rel.ends_with(".jsonl") {
                 continue;
@@ -1380,7 +1499,8 @@ fn refresh_idle_status(st: &AppState, cfg: &HubCfg, force_off: bool) {
 /// Files/bytes the hub stores (shared/ + sandboxes/**), for the card text.
 pub fn dir_stats(dir: &Path) -> (u64, u64) {
     let mut v = Vec::new();
-    walk_files(dir, "", &mut v, TREE_CAP);
+    // Stats must count what is on disk, ceiling or not.
+    walk_files(dir, "", &mut v, TREE_CAP, u64::MAX);
     let files = v.len() as u64;
     let bytes = v.iter().map(|(_, s)| *s).sum();
     (files, bytes)
@@ -1489,5 +1609,317 @@ mod tests {
         assert!(4u64 < cur, "small push must NOT overwrite");
         assert!(7u64 >= cur, "large push overwrites");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── body reads: the 2026-12-18 "1 MiB blob limit" regression ──────
+
+    #[derive(Clone)]
+    enum Step {
+        Give(usize),
+        WouldBlock,
+        WouldBlockForever,
+        Eof,
+    }
+
+    /// Scripted reader: lets a test hand the loop exactly the one event it
+    /// is about (an empty queue, an early FIN) without a socket in the way.
+    struct Scripted {
+        steps: Vec<Step>,
+        i: usize,
+    }
+
+    impl std::io::Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.steps.get(self.i).cloned() {
+                None => Ok(0),
+                Some(Step::Give(n)) => {
+                    self.i += 1;
+                    let n = n.min(buf.len());
+                    for b in &mut buf[..n] {
+                        *b = b'a';
+                    }
+                    Ok(n)
+                }
+                Some(Step::WouldBlock) => {
+                    self.i += 1;
+                    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "no data yet"))
+                }
+                Some(Step::WouldBlockForever) => {
+                    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "still nothing"))
+                }
+                Some(Step::Eof) => {
+                    self.i += 1;
+                    Ok(0)
+                }
+            }
+        }
+    }
+
+    fn body_file(tag: &str) -> (PathBuf, fs::File) {
+        let dir = std::env::temp_dir().join(format!("pisu-body-{tag}-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("body.tmp");
+        let f = fs::File::create(&p).unwrap();
+        (dir, f)
+    }
+
+    #[test]
+    fn read_body_survives_wouldblock_gaps() {
+        // The regression itself: an empty queue is *waiting*, not a dead
+        // client. Before the fix this exact shape truncated a >1 MiB PUT.
+        let (dir, mut file) = body_file("gaps");
+        let mut r = Scripted {
+            steps: vec![
+                Step::WouldBlock,
+                Step::Give(8 * 1024),
+                Step::WouldBlock,
+                Step::WouldBlock,
+                Step::Give(8 * 1024),
+            ],
+            i: 0,
+        };
+        let n = read_body_to_file(&mut r, 16 * 1024, &mut file, Duration::from_millis(500))
+            .expect("WouldBlock must not truncate");
+        drop(file);
+        assert_eq!(n, 16 * 1024);
+        assert_eq!(fs::metadata(dir.join("body.tmp")).unwrap().len(), n);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_body_calls_early_close_incomplete_not_truncated() {
+        let (dir, mut file) = body_file("eof");
+        let mut r = Scripted {
+            steps: vec![Step::Give(1024), Step::Eof],
+            i: 0,
+        };
+        let e = read_body_to_file(&mut r, 64 * 1024, &mut file, Duration::from_millis(500))
+            .unwrap_err();
+        drop(file);
+        assert!(matches!(e, BodyErr::Eof(1024)), "got {e:?}");
+        let (status, msg) = body_err_reply(&e, 64 * 1024, Duration::from_secs(30));
+        assert_eq!(status, 400);
+        assert!(msg.contains("incomplete body"), "{msg}");
+        assert!(!msg.contains("truncated"), "the misleading text is retired");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_body_gives_up_on_a_stalled_writer() {
+        let (dir, mut file) = body_file("stall");
+        let mut r = Scripted {
+            steps: vec![Step::Give(4096), Step::WouldBlockForever],
+            i: 0,
+        };
+        let t = Instant::now();
+        let e = read_body_to_file(&mut r, 1024 * 1024, &mut file, Duration::from_millis(250))
+            .unwrap_err();
+        drop(file);
+        assert!(matches!(e, BodyErr::Idle(4096)), "got {e:?}");
+        let (status, msg) = body_err_reply(&e, 1024 * 1024, Duration::from_secs(30));
+        assert_eq!(status, 408);
+        assert!(msg.contains("stalled"), "{msg}");
+        assert!(
+            t.elapsed() >= Duration::from_millis(250),
+            "gave up before the idle budget"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_label_keeps_pi_hub_wording() {
+        assert_eq!(max_label(64 * 1024 * 1024), "64MB");
+        assert_eq!(max_label(2 * 1024 * 1024), "2MB");
+        assert_eq!(max_label(64 * 1024), "65 KB", "odd sizes use the card units");
+    }
+
+    // ── the listener itself, over a real socket ───────────────────
+
+    struct HubTest {
+        addr: std::net::SocketAddr,
+        dir: PathBuf,
+        stop: Arc<Flag>,
+    }
+
+    impl HubTest {
+        /// Real `run()` on an ephemeral loopback port (never a fixed one:
+        /// see the isolation rules in AGENTS.md) with its own data dir.
+        fn start(tag: &str, max_blob: u64, idle: Duration) -> HubTest {
+            let dir = std::env::temp_dir().join(format!("pisu-hub-{tag}-{}", now_ms()));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(".token"), b"hub-test-token\n").unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub = Arc::new(Hub {
+                dir: dir.clone(),
+                token_file: dir.join(".token"),
+                max_blob,
+                idle,
+                tx: Mutex::new(None),
+            });
+            let stop = Arc::new(Flag::new(true));
+            let (l, h, s) = (listener, hub, stop.clone());
+            std::thread::spawn(move || run(l, h, s));
+            HubTest { addr, dir, stop }
+        }
+
+        fn blob(&self, rel: &str) -> PathBuf {
+            self.dir.join(rel)
+        }
+    }
+
+    enum PutKind {
+        /// whole body, `gap` between `chunk`-sized writes
+        Full { chunk: usize, gap: Duration },
+        /// write `bytes`, then hang up (client died mid-body)
+        Abandon { bytes: usize },
+        /// write `bytes`, then go silent without closing
+        Stall { bytes: usize, silence: Duration },
+    }
+
+    fn put(h: &HubTest, rel: &str, token: &str, total: usize, kind: PutKind) -> (u16, String) {
+        let mut s = TcpStream::connect(h.addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(
+            s,
+            "PUT /v1/sessions/blob/{rel} HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer {token}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("head");
+        let pad = [7u8; 256 * 1024];
+        match &kind {
+            PutKind::Full { chunk, gap } => {
+                let mut left = total;
+                while left > 0 {
+                    let n = (*chunk).min(left);
+                    s.write_all(&pad[..n]).expect("write body");
+                    left -= n;
+                    if gap.as_millis() > 0 {
+                        std::thread::sleep(*gap);
+                    }
+                }
+            }
+            PutKind::Abandon { bytes } => {
+                s.write_all(&pad[..*bytes]).expect("write partial");
+                s.flush().unwrap();
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            PutKind::Stall { bytes, silence } => {
+                s.write_all(&pad[..*bytes]).expect("write partial");
+                s.flush().unwrap();
+                std::thread::sleep(*silence);
+            }
+        }
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+        let code = buf
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, buf)
+    }
+
+    #[test]
+    fn hub_put_paced_body_past_one_mebibyte_lands() {
+        // The incident's shape: a session jsonl just over 1 MiB, written in
+        // chunks so the server's read queue runs dry between segments.
+        let h = HubTest::start("big", 64 * 1024 * 1024, Duration::from_secs(5));
+        let total = 1536 * 1024 + 7;
+        let (code, body) = put(
+            &h,
+            "sandboxes/test/big.jsonl",
+            "hub-test-token",
+            total,
+            PutKind::Full {
+                chunk: 64 * 1024,
+                gap: Duration::from_millis(2),
+            },
+        );
+        assert_eq!(code, 200, "response: {body}");
+        assert_eq!(fs::metadata(h.blob("sandboxes/test/big.jsonl")).unwrap().len() as usize, total);
+        h.stop.set(false);
+        let _ = fs::remove_dir_all(&h.dir);
+    }
+
+    #[test]
+    fn hub_413_reports_the_configured_ceiling() {
+        let h = HubTest::start("413", 2 * 1024 * 1024, Duration::from_secs(5));
+        let (code, body) = put(
+            &h,
+            "sandboxes/test/fat.jsonl",
+            "hub-test-token",
+            3 * 1024 * 1024,
+            PutKind::Full {
+                chunk: 64 * 1024,
+                gap: Duration::from_millis(0),
+            },
+        );
+        assert_eq!(code, 413, "response: {body}");
+        assert!(body.contains("too large (max 2MB)"), "{body}");
+        assert!(!h.blob("sandboxes/test/fat.jsonl").exists());
+        h.stop.set(false);
+        let _ = fs::remove_dir_all(&h.dir);
+    }
+
+    #[test]
+    fn hub_short_body_is_400_and_lands_nothing() {
+        let h = HubTest::start("short", 64 * 1024 * 1024, Duration::from_secs(5));
+        let (code, body) = put(
+            &h,
+            "sandboxes/test/dying.jsonl",
+            "hub-test-token",
+            1024 * 1024,
+            PutKind::Abandon { bytes: 64 * 1024 },
+        );
+        assert_eq!(code, 400, "response: {body}");
+        assert!(body.contains("incomplete body"), "{body}");
+        assert!(!h.blob("sandboxes/test/dying.jsonl").exists());
+        let temps: Vec<_> = fs::read_dir(&h.dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".put-"))
+            .collect();
+        assert!(temps.is_empty(), "temp file leaked: {temps:?}");
+        h.stop.set(false);
+        let _ = fs::remove_dir_all(&h.dir);
+    }
+
+    #[test]
+    fn hub_stalled_body_is_408_not_a_truncation_500() {
+        let h = HubTest::start("stalled", 64 * 1024 * 1024, Duration::from_millis(400));
+        let (code, body) = put(
+            &h,
+            "sandboxes/test/slow.jsonl",
+            "hub-test-token",
+            4 * 1024 * 1024,
+            PutKind::Stall {
+                bytes: 16 * 1024,
+                silence: Duration::from_millis(1600),
+            },
+        );
+        assert_eq!(code, 408, "response: {body}");
+        assert!(body.contains("stalled"), "{body}");
+        assert!(!body.contains("body truncated"), "{body}");
+        h.stop.set(false);
+        let _ = fs::remove_dir_all(&h.dir);
+    }
+
+    #[test]
+    fn hub_auth_rejection_still_drains_the_body() {
+        let h = HubTest::start("401", 64 * 1024 * 1024, Duration::from_secs(5));
+        let (code, body) = put(
+            &h,
+            "sandboxes/test/x.jsonl",
+            "wrong-token",
+            200 * 1024,
+            PutKind::Full {
+                chunk: 64 * 1024,
+                gap: Duration::from_millis(0),
+            },
+        );
+        assert_eq!(code, 401, "response: {body}");
+        assert!(body.contains("unauthorized"), "{body}");
+        h.stop.set(false);
+        let _ = fs::remove_dir_all(&h.dir);
     }
 }

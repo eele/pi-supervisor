@@ -63,6 +63,12 @@ fn default_debounce() -> u64 {
 fn default_interval() -> u64 {
     300
 }
+fn default_max_blob_mb() -> u64 {
+    64
+}
+fn default_body_idle() -> u64 {
+    30
+}
 fn default_sse() -> String {
     "auto".into()
 }
@@ -92,6 +98,16 @@ pub struct SessionHubConfig {
     pub push_debounce_secs: u64,
     /// Periodic reconciliation interval.
     pub sync_interval_secs: u64,
+    /// Per-blob PUT ceiling, in MiB (pi-hub parity: 64). Caps BOTH the
+    /// hub's 413 gate and the sync engine's "skip oversized" filter, so a
+    /// value that is too small degrades to "big sessions stop syncing and
+    /// the card says why" — it can never turn into a silent truncation.
+    /// Clamped to 1..=1024 MiB by `max_blob_bytes`.
+    pub max_blob_mb: u64,
+    /// Longest gap between body bytes the hub tolerates before it calls an
+    /// upload dead (408). Also the listener's socket read timeout.
+    /// Clamped to 5..=3600 s by `body_idle`.
+    pub body_idle_secs: u64,
     /// Last sync-cycle result, so the card can render its Synced/Failed
     /// state on a cold start (before the engine has run once).
     pub last: Option<SessyncLast>,
@@ -108,8 +124,25 @@ impl Default for SessionHubConfig {
             token_file: String::new(),
             push_debounce_secs: default_debounce(),
             sync_interval_secs: default_interval(),
+            max_blob_mb: default_max_blob_mb(),
+            body_idle_secs: default_body_idle(),
             last: None,
         }
+    }
+}
+
+impl SessionHubConfig {
+    /// Effective per-blob ceiling in bytes. The clamp keeps a typo'd config
+    /// (0, or 100000) from either refusing every upload or inviting a
+    /// multi-GB body.
+    pub fn max_blob_bytes(&self) -> u64 {
+        self.max_blob_mb.clamp(1, 1024) * 1024 * 1024
+    }
+
+    /// Effective body idle window; 5 s floor so a LAN hiccup is not fatal,
+    /// 1 h ceiling so a broken value cannot park a hub thread all day.
+    pub fn body_idle(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.body_idle_secs.clamp(5, 3600))
     }
 }
 
@@ -397,6 +430,10 @@ mod tests {
         assert!(cfg.services.sessync);
         assert_eq!(cfg.sessync.push_debounce_secs, 30);
         assert_eq!(cfg.sessync.sync_interval_secs, 300);
+        assert_eq!(cfg.sessync.max_blob_mb, 64);
+        assert_eq!(cfg.sessync.body_idle_secs, 30);
+        assert_eq!(cfg.sessync.max_blob_bytes(), 64 * 1024 * 1024);
+        assert_eq!(cfg.sessync.body_idle(), std::time::Duration::from_secs(30));
         assert!(cfg.sessync.last.is_none());
         // Partial block keeps the other defaults
         let cfg: AppConfig = serde_json::from_str(
@@ -406,6 +443,17 @@ mod tests {
         assert_eq!(cfg.sessync.hub_url, "http://hub.local:3000");
         assert!(!cfg.sessync.upstream_enabled);
         assert_eq!(cfg.sessync.port, 60030);
+        // Out-of-range ceilings are clamped, never taken literally.
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"sessync":{"max_blob_mb":4,"body_idle_secs":120}}"#).unwrap();
+        assert_eq!(cfg.sessync.max_blob_bytes(), 4 * 1024 * 1024);
+        assert_eq!(cfg.sessync.body_idle(), std::time::Duration::from_secs(120));
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"sessync":{"max_blob_mb":0,"body_idle_secs":0}}"#).unwrap();
+        assert_eq!(cfg.sessync.max_blob_bytes(), 1024 * 1024);
+        assert_eq!(cfg.sessync.body_idle(), std::time::Duration::from_secs(5));
+        let cfg: AppConfig = serde_json::from_str(r#"{"sessync":{"max_blob_mb":99999}}"#).unwrap();
+        assert_eq!(cfg.sessync.max_blob_bytes(), 1024 * 1024 * 1024);
         // last-result round trip
         let mut cfg = cfg;
         cfg.sessync.last = Some(SessyncLast {

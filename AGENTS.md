@@ -18,6 +18,7 @@ anything that starts a process, opens a port, or mutates host-global state.
   | host PowerShell MCP gateway | `37022` (`PI_PS_PORT`) | the `host-powershell` MCP this repo's tests use |
   | agent bridge | `60022` (`PI_BRIDGE_PORT`) | Pi ↔ Claude Code / Codex bridge |
   | notify | `60000` (`PI_NOTIFY_PORT`) | `POST /notify` desktop toasts |
+  | session hub | `60030` (`sessync.port` in `config.json`) | local pi-hub v3 store the sandbox pushes session jsonl to; per-blob ceiling = `sessync.max_blob_mb` (default 64) |
   | WebView2 CDP | none by default | only ever opened by a test harness through `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` |
 - The gateway token is `%USERPROFILE%\.pi\agent\host-ps-key` (32 hex,
   `0600`), mirrored into `HKCU\Environment\HOST_PS_KEY`. **Never print it**;
@@ -86,6 +87,7 @@ without touching the live instance. It was proven working on 2026-12-17.
 | `stop-fork.ps1` | kill **only** the recorded PID, confirm the live instance survived |
 | `fork.config.json` | copied to `config.json` next to the fork exe by `build-fork.ps1`: gateway on `37099`, Pageant/bridge/notify off, `sandbox_name = pi-su-fork-void` (a name no recreate path can match) |
 | `fork.spec.ts` | the E2E suite: runs *from the sandbox*, drives the fork's real UI over CDP and its gateway over HTTP |
+| `hub-e2e.ps1` | Session Hub E2E: PUTs against the fork's hub on **host loopback** (default `:60099`) and asserts the body-handling contract below. No CDP needed, so it never opens the `-PublicCdp` hole. |
 | `../playwright.fork.config.ts` | runner config (no `webServer`, 300 s timeouts) |
 
 ### Why not `tests/e2e-real`?
@@ -212,3 +214,15 @@ positive control against the fork DB.
 - The UI's sandbox chip lives in `src/lib/components/StatusBar.svelte` /
   `ServicesPanel.svelte`; `#sandbox-name` is the supervisor's own config name,
   not the real sandbox id.
+- **Session Hub body handling has a three-way contract**
+  (`src-tauri/src/services/sessync.rs`): over the ceiling → `413 too large
+  (max <sessync.max_blob_mb>MB)`; client hung up mid-body → `400 incomplete
+  body`; body silent for `sessync.body_idle_secs` → `408 body stalled`. The
+  old single `500 {"error":"body truncated"}` is retired on purpose: it is
+  what made the 2026-12-18 incident look like a "1 MiB upload limit". Two
+  traps behind this: an accepted socket on Windows **inherits the listener's
+  nonblocking mode** (`run()` must clear it, or every read that meets an
+  empty TCP queue looks like a dead client), and the ceiling is config, not a
+  constant - a session jsonl that outgrows it must stop syncing loudly,
+  never be silently cut. Prove changes with `hub-e2e.ps1` plus
+  `cargo test --release --bin pi-supervisor -- sessync::`.

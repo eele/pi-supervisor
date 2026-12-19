@@ -274,6 +274,8 @@ pub fn start_sessync(st: &Arc<AppState>) -> Result<(), String> {
     let hub = Arc::new(sessync::Hub {
         dir: cfg.dir.clone(),
         token_file: cfg.token_file.clone(),
+        max_blob: cfg.max_blob,
+        idle: cfg.idle,
         tx: std::sync::Mutex::new(Some(tx.clone())),
     });
     if let Err(e) = std::fs::create_dir_all(cfg.dir.join("sandboxes")).and_then(|()| std::fs::create_dir_all(cfg.dir.join("shared"))) {
