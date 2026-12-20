@@ -449,3 +449,83 @@ test("a finished run leaves a 'last recreate' row on the card", async ({ page })
     { timeout: 5000 }
   );
 });
+
+// ─── the three things a live pull exposed on a real host ───────────────────
+// The header used to print the sum of FINISHED steps, so during a six-minute
+// `run -d` it sat at "529 ms so far"; the log pane never scrolled; and sbx's
+// real per-layer lines were not recognized, so no row appeared at all.
+
+test("the header clock keeps ticking while a step is still running", async ({
+  page,
+}) => {
+  await startRecreate(page);
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({
+      active: true,
+      tick: 3,
+      layers: "none",
+      hold: true,
+    })
+  );
+  const elapsed = page.locator('[data-testid="recreate-elapsed"]');
+  await expect(elapsed).toBeVisible({ timeout: 5000 });
+  const first = await elapsed.innerText();
+  // the running node shows its own live duration, not a silent 0
+  await expect(page.locator('[data-testid="step-ms-2"]')).toContainText(/…$/);
+  await page.waitForTimeout(1400);
+  const second = await elapsed.innerText();
+  expect(second).not.toBe(first);
+});
+
+test("the log pane follows the newest frame as they arrive", async ({ page }) => {
+  await startRecreate(page);
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({ active: true, tick: 12, layers: "sbx", hold: true })
+  );
+  const log = page.locator('[data-testid="step-log-2"]');
+  await expect(log).toBeVisible({ timeout: 5000 });
+  const gap = () =>
+    log.evaluate((n) => n.scrollHeight - n.clientHeight - n.scrollTop);
+  // overflow the pane, then expect the pane to be sitting at the bottom
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({ active: true, tick: 40, layers: "sbx", hold: true })
+  );
+  await expect
+    .poll(gap, { timeout: 5000, message: "log pane must stay pinned to the tail" })
+    .toBeLessThan(6);
+  await expect(log).toContainText("b6a7c8d9e0f1 downloaded");
+});
+
+test("sbx completion rows show their size but never an invented percentage", async ({
+  page,
+}) => {
+  await startRecreate(page);
+  await page.evaluate(() =>
+    // tick 14: eight rows in (two of them carrying a size) and the run has
+    // not reached the mock's "finished" frame yet
+    (window as any).__mock.setRecreate({
+      active: true,
+      tick: 14,
+      layers: "sbx",
+      hold: true,
+    })
+  );
+  const rows = page.locator('[data-testid="step-layers-2"]');
+  await expect(rows).toBeVisible({ timeout: 5000 });
+  await expect(page.locator('[data-testid^="layer-row-2-"]')).toHaveCount(8);
+  // the two rows that carried a size say so…
+  await expect(page.locator('[data-testid="layer-meta-2-4"]')).toContainText(/KB/);
+  // …the ones that did not stay silent about numbers
+  const plain = page.locator('[data-testid="layer-meta-2-0"]');
+  await expect(plain).toContainText("downloaded");
+  await expect(plain).not.toContainText("/");
+  await expect(plain).not.toContainText("%");
+  // a cached layer is its own word, not a zero-byte download
+  await expect(page.locator('[data-testid="layer-meta-2-3"]')).toContainText(
+    "already present"
+  );
+  await expect(page.locator('[data-testid="layers-unknown-2"]')).toBeVisible();
+  await expect(page.locator('[data-testid="step-detail-2"]')).toContainText(
+    "total size unknown"
+  );
+});

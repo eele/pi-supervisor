@@ -48,6 +48,11 @@ pub struct LayerProgress {
     pub pct: u8,
     pub rate_bps: u64,
     pub eta_s: u64,
+    /// this row's own totals are real (`total > 0`). sbx prints a size only
+    /// for some layers, so trust is per row: a completed layer without a
+    /// size is still complete, it just has no percentage to show.
+    #[serde(default)]
+    pub known: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -58,6 +63,12 @@ pub struct RecreateStep {
     /// wall-clock ms of this step (0 until it finishes)
     #[serde(default)]
     pub ms: u64,
+    /// epoch ms when the step went active; 0 = not started yet. The UI draws
+    /// the live duration of the RUNNING step from this — `ms` only exists
+    /// once the step ends, so summing `ms` froze the header at the last
+    /// finished step's total while a long pull was still going.
+    #[serde(default)]
+    pub started_at_ms: u64,
     /// one-line summary: resolved tag, "pull 3/9 · 412 MB/780 MB · 12 MB/s"…
     #[serde(default)]
     pub detail: String,
@@ -74,6 +85,10 @@ pub struct RecreateStep {
 #[derive(serde::Serialize)]
 pub struct RecreateState {
     pub active: bool,
+    /// epoch ms when this run started; 0 = idle. Drives the ticking
+    /// "… so far" counter in the timeline header.
+    #[serde(default)]
+    pub started_at_ms: u64,
     pub steps: Vec<RecreateStep>,
     pub error: Option<String>,
     /// the run was cut short by the Stop button (not a failure to report)
@@ -164,6 +179,7 @@ impl AppState {
             }),
             sessions: Mutex::new(SessionsSnapshot::default()),
             recreate: Mutex::new(RecreateState {
+                started_at_ms: 0,
                 active: false,
                 steps: Vec::new(),
                 error: None,
@@ -173,6 +189,7 @@ impl AppState {
             recreate_busy: AtomicBool::new(false),
             recreate_cancel: Arc::new(Flag::new(false)),
             recreate_diag: Mutex::new(RecreateState {
+                started_at_ms: 0,
                 active: false,
                 steps: Vec::new(),
                 error: None,
@@ -216,6 +233,7 @@ mod tests {
             ms: 1200,
             detail: "pull 3/9 layers".into(),
             log: vec!["── PREPARE IMAGE".into()],
+            started_at_ms: 9_900,
             layers: vec![LayerProgress {
                 id: "a1b2c3d4e5f6".into(),
                 phase: "downloading".into(),
@@ -224,6 +242,7 @@ mod tests {
                 pct: 25,
                 rate_bps: 5,
                 eta_s: 6,
+                known: true,
             }],
             layers_known: true,
         };
@@ -231,11 +250,15 @@ mod tests {
         assert!(json.contains("\"layersKnown\":true"), "{json}");
         assert!(json.contains("\"rateBps\":5"), "{json}");
         assert!(json.contains("\"label\":\"run -d\""), "{json}");
+        assert!(json.contains("\"startedAtMs\":9900"), "{json}");
+        assert!(json.contains("\"known\":true"), "{json}");
         let back: RecreateStep =
             serde_json::from_str(r#"{"label":"rm","status":"done"}"#).unwrap();
         assert_eq!(back.ms, 0);
+        assert_eq!(back.started_at_ms, 0);
         assert!(back.log.is_empty());
         assert!(!back.layers_known);
+        assert!(back.layers.is_empty());
     }
 
     #[test]

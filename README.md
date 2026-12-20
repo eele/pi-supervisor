@@ -44,14 +44,24 @@ Recreate streams `sbx` output live (400 ms poll), one node per step:
 | --- | --- |
 | `rm` | the child's own words (a missing sandbox is not an error) |
 | `resolve latest kit` | the tag picked from `zot_repo` (zot down → `kit_fallback_tag`) |
-| `run -d` | per-layer rows (`id · 12.3 MB/45.6 MB · 12.4 MB/s · eta 30 s`) **when the runtime prints them**, plus the raw output tail |
+| `run -d` | one row per layer **as the runtime reports it**, plus the raw output tail. With byte totals: `id · 12.3 MB/45.6 MB · 12.4 MB/s · eta 30 s`. With sbx's real completion lines (`acae77c6e1da downloaded`, `eff95a18b27d downloaded  1.9 kB`): a full bar, the size when the line carried one, `already present` for a cached layer |
 | `wait ready` | how long the VM/agent took to report `running` |
 | `push tokens` | token push result |
 
-Honesty rule: if the stream never declares layer totals — which is what
-`sbx` v0.46 does, because the pull happens in `sandboxd` and the CLI only
-prints `── SECTION` / `→ verb` / `✓ done` lines — the bar is striped and
-indeterminate and **no percentage is shown anywhere**.
+The header timer is the run's **live wall clock** (`recreate.startedAtMs`), not
+the sum of the steps that have finished — a still-running six-minute step must
+keep counting.
+
+Honesty rule: a percentage needs a real total. `sbx` v0.46 prints one line per
+layer **when that layer finishes**, and puts a size on only some of them, so
+those rows show "downloaded" (or "already present") with no numbers; a row that
+carried a size shows a real 100 %. The overall bar stays striped and
+indeterminate, and **no percentage is shown anywhere** unless the stream
+declared byte totals (`known`) or a layer count (`pulling 9 layers` →
+`pull 3/9 layers`).
+
+The log pane follows the tail as frames arrive; scroll up and it stops yanking
+you back, scroll back down and it follows again.
 
 - **No wall-clock timeout.** A cold pull of a big kit legitimately takes tens
   of minutes; a timer that turns that into a failed recreate is worse than no

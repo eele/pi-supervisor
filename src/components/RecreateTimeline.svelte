@@ -4,7 +4,8 @@
   /**
    * Vertical recreate timeline: one node per backend step, live duration,
    * one summary line, the layer table when the runtime exposes per-layer
-   * progress, and the raw output tail in a scrollable pane.
+   * progress, and the raw output tail in a scrollable pane that follows the
+   * tail unless the user scrolled up to read history.
    *
    * `data-testid="step-ticker"` / `ticker-step-{i}` are kept on purpose:
    * the existing E2E assertions (mock + real-host specs) target them.
@@ -51,9 +52,35 @@
     onStop();
   }
 
-  const totalMs = $derived(
-    rec.steps.reduce((a, s) => a + (s.ms || 0), 0)
+  /**
+   * A 500 ms clock of our own. The backend only publishes `ms` when a step
+   * ENDS, so without this the header froze at the sum of the finished steps
+   * (492 + 37 = 529 ms) while a six-minute pull was still running.
+   */
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!rec.active) return;
+    now = Date.now();
+    const t = setInterval(() => (now = Date.now()), 500);
+    return () => clearInterval(t);
+  });
+
+  const totalMs = $derived(rec.steps.reduce((a, s) => a + (s.ms || 0), 0));
+
+  /** Live elapsed of the whole run; falls back to the finished total. */
+  const runMs = $derived(
+    rec.active && rec.startedAtMs > 0
+      ? Math.max(0, now - rec.startedAtMs)
+      : totalMs
   );
+
+  /** Live duration shown on a single node. */
+  function stepMs(s: RecreateState["steps"][number]): string {
+    if (s.ms > 0) return fmtMs(s.ms);
+    if (s.status === "active" && s.startedAtMs > 0)
+      return fmtMs(Math.max(0, now - s.startedAtMs)) + "…";
+    return "";
+  }
 
   function fmtBytes(n: number): string {
     if (!n || n < 0) return "0 B";
@@ -68,13 +95,57 @@
   }
   function fmtMs(ms: number): string {
     if (!ms) return "";
-    if (ms < 1000) return `${ms} ms`;
+    if (ms < 1000) return `${Math.round(ms)} ms`;
     const s = ms / 1000;
     if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)} s`;
     return `${Math.floor(s / 60)} m ${Math.round(s % 60)} s`;
   }
+  function isComplete(l: LayerProgress): boolean {
+    return l.phase === "done" || l.phase === "cached";
+  }
   function phaseWord(l: LayerProgress): string {
-    return l.phase === "downloaded" ? "download complete" : l.phase;
+    switch (l.phase) {
+      case "cached":
+        return "already present";
+      case "done":
+        return "downloaded";
+      default:
+        return l.phase;
+    }
+  }
+  /** Bar width for a row: a real percentage only where the totals are real. */
+  function barPct(l: LayerProgress): number {
+    if (l.known) return l.pct;
+    // A finished layer is finished even when the runtime never printed its
+    // size — 100 % here is a fact, not an estimate. Still running with no
+    // total → -1, which the CSS turns into the indeterminate stripe.
+    return isComplete(l) ? 100 : -1;
+  }
+
+  /**
+   * Keep the log pane pinned to the newest line. The scroll listener is what
+   * makes it polite: once the user drags away from the bottom we stop yanking
+   * them back, and following resumes when they scroll back down.
+   */
+  function followLog(node: HTMLDivElement) {
+    let follow = true;
+    const gap = () => node.scrollHeight - node.clientHeight - node.scrollTop;
+    const onScroll = () => {
+      follow = gap() < 24;
+    };
+    const pin = () => {
+      if (follow) node.scrollTop = node.scrollHeight;
+    };
+    const mo = new MutationObserver(pin);
+    node.addEventListener("scroll", onScroll, { passive: true });
+    mo.observe(node, { childList: true, subtree: true, characterData: true });
+    pin();
+    return {
+      destroy() {
+        mo.disconnect();
+        node.removeEventListener("scroll", onScroll);
+      },
+    };
   }
 </script>
 
@@ -82,7 +153,9 @@
   <div class="tl-head">
     <span class="tl-title">
       {#if rec.active}
-        recreating…{#if totalMs > 0} <span class="tl-muted">{fmtMs(totalMs)} so far</span>{/if}
+        recreating…<span class="tl-muted" data-testid="recreate-elapsed"
+          >{fmtMs(runMs) || "0 ms"} so far</span
+        >
       {:else if rec.cancelled}
         recreate stopped
       {:else if rec.error}
@@ -141,7 +214,9 @@
         <div class="tl-body">
           <div class="tl-row">
             <span class="tl-label">{s.label}</span>
-            {#if s.ms > 0}<span class="tl-muted">{fmtMs(s.ms)}</span>{/if}
+            {#if stepMs(s)}
+              <span class="tl-muted" data-testid="step-ms-{i}">{stepMs(s)}</span>
+            {/if}
             {#if s.status === "active"}
               <span class="tl-badge running" data-testid="step-running-{i}">▸ running</span>
             {:else if s.status === "done"}
@@ -162,23 +237,25 @@
           {#if s.layers.length > 0}
             <div class="tl-layers" data-testid="step-layers-{i}">
               {#each s.layers as l, li (l.id + li)}
+                {@const w = barPct(l)}
                 <div class="tl-layer" data-testid="layer-row-{i}-{li}">
                   <span class="layer-id" title={l.id}>{l.id}</span>
-                  <span class="layer-bar {s.layersKnown ? "" : "indet"}">
+                  <span class="layer-bar {w < 0 ? "indet" : ""}">
                     <span
                       class="layer-fill"
-                      style="width: {s.layersKnown ? l.pct : 100}%"
+                      style="width: {w < 0 ? 100 : w}%"
                       data-testid="layer-bar-{i}-{li}"
-                      data-pct={s.layersKnown ? l.pct : -1}
+                      data-pct={w}
                     ></span>
                   </span>
-                  <span class="layer-meta">
-                    {#if s.layersKnown}
+                  <span class="layer-meta" data-testid="layer-meta-{i}-{li}">
+                    {#if l.known}
                       {fmtBytes(l.done)} / {fmtBytes(l.total)} · {phaseWord(l)}
                       {#if l.rateBps > 0} · {fmtBytes(l.rateBps)}/s{/if}
                       {#if l.etaS > 0} · eta {l.etaS}s{/if}
                     {:else}
                       {phaseWord(l)}
+                      {#if l.done > 0} · {fmtBytes(l.done)}{/if}
                     {/if}
                   </span>
                 </div>
@@ -193,10 +270,13 @@
 
           {#if s.log.length > 0}
             <!-- Scrollable by design: when the window is too short the pane
-                 gets its own scrollbar instead of pushing the card open. -->
+                 gets its own scrollbar instead of pushing the card open.
+                 use:followLog keeps the newest line in view, which is the
+                 whole point of streaming the child's stdout. -->
             <div
               class="tl-log {s.status === 'active' ? 'live' : ''}"
               data-testid="step-log-{i}"
+              use:followLog
             >
               {#each s.log as line, k (k)}<div class="log-line">{line}</div>{/each}
             </div>

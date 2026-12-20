@@ -14,6 +14,7 @@ fn snapshot_recreate(st: &AppState) -> RecreateState {
     let last = st.cfg.lock().unwrap().recreate.last.clone();
     RecreateState {
         active: r.active,
+        started_at_ms: r.started_at_ms,
         steps: r.steps.clone(),
         error: r.error.clone(),
         cancelled: r.cancelled,

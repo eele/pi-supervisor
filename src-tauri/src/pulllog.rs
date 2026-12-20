@@ -10,7 +10,17 @@
 //!        `a1b2c3d4e5f6: Extracting   34MB/88.4MB`
 //!        `a1b2c3d4e5f6: Pull complete`
 //! 2. buildkit — `#7 12.4 / 45.6 MB 3.1 MB/s`, `#7 DONE 12.4s`.
-//! 3. sbx v0.46 section grammar, verified on a real host run (fixtures/):
+//! 3. sbx's OWN per-layer completion lines — what a real successful
+//!    recreate actually prints (fixtures/sbx_run_pull_ok.txt, transcribed
+//!    from a live 2026-12-20 run): a bare 12-hex id, NO colon, a lower-case
+//!    word, and a size only on some rows:
+//!        `acae77c6e1da downloaded`
+//!        `4f4fb700ef54 already present`
+//!        `eff95a18b27d downloaded  1.9 kB`
+//!    One line per layer, printed when that layer FINISHES: there is no
+//!    in-flight byte percentage to recover, so a row goes 0 → complete and
+//!    the size is only `known` when that line happened to carry one.
+//! 4. sbx v0.46 section grammar, verified on a real host run (fixtures/):
 //!        `── RESOLVE SETUP` / `── PREPARE IMAGE`
 //!          `→ pull zot.byte.art/blackbox/pi-agent:<tag>`
 //!          `✓ configuration resolved`
@@ -19,7 +29,7 @@
 //!    v0.46 hands the pull to sandboxd and prints NO per-layer rows, so a
 //!    run like this yields `known == false`: the UI then shows the section
 //!    lines and an indeterminate bar instead of inventing a percentage.
-//! 4. anything else → kept verbatim (capped) so a future sbx that changes
+//! 5. anything else → kept verbatim (capped) so a future sbx that changes
 //!    wording still leaves an evidence trail in the timeline.
 
 use std::time::Instant;
@@ -58,6 +68,10 @@ pub struct PullLog {
     pub bytes_total: u64,
     /// Every seen layer declares a total > 0 → percentages can be trusted.
     pub known: bool,
+    /// Total number of layers, ONLY when the stream actually said so
+    /// (`pulling 9 layers`). None means "we cannot know how many are
+    /// coming", so the summary must not print a `x/y` fraction.
+    pub total_layers: Option<usize>,
     window: Vec<Sample>,
     /// sbx's own key/value lines (kit/image/workspace…) for diagnostics.
     pub refs: Vec<(String, String)>,
@@ -74,6 +88,15 @@ impl PullLog {
             return;
         }
         if let Some(l) = layer_line(line) {
+            self.upsert(l);
+            self.sample();
+            return;
+        }
+        if let Some(n) = declared_layer_count(line) {
+            self.total_layers = Some(n);
+            return;
+        }
+        if let Some(l) = sbx_layer_line(line) {
             self.upsert(l);
             self.sample();
             return;
@@ -106,8 +129,8 @@ impl PullLog {
                 // Never walk a finished layer backwards, and never lose a
                 // total that arrived with a later frame.
                 let prev = &self.layers[i];
-                if prev.phase == "done" && l.phase != "done" {
-                    l.phase = "done".into();
+                if is_complete(&prev.phase) && !is_complete(&l.phase) {
+                    l.phase = prev.phase.clone();
                 }
                 if l.total == 0 {
                     l.total = prev.total;
@@ -122,7 +145,8 @@ impl PullLog {
                 if l.phase == "done" && l.total > 0 {
                     l.done = l.total;
                 }
-                l.pct = pct_of(l.done, l.total, prev.phase == "done");
+                l.pct = pct_of(l.done, l.total, is_complete(&prev.phase));
+                l.known = l.total > 0;
                 self.layers[i] = l;
             }
             None => {
@@ -130,6 +154,7 @@ impl PullLog {
                     return;
                 }
                 l.pct = pct_of(l.done, l.total, false);
+                l.known = l.total > 0;
                 self.order.push(l.id.clone());
                 self.layers.push(l);
             }
@@ -196,7 +221,7 @@ impl PullLog {
     /// One-line summary for the timeline node, e.g.
     /// `pull 3/9 layers · 412 MB/780 MB · 12.4 MB/s · eta 30 s`.
     pub fn summary(&self) -> String {
-        let done_layers = self.layers.iter().filter(|l| l.phase == "done").count();
+        let done_layers = self.layers.iter().filter(|l| is_complete(&l.phase)).count();
         if self.layers.is_empty() {
             // A section-only stream (sbx v0.46): the most meaningful line is
             // the failure if there is one, not the last thing that printed.
@@ -212,10 +237,21 @@ impl PullLog {
             };
         }
         if !self.known {
-            return format!(
-                "{done_layers}/{} layers · bytes unknown",
-                self.layers.len()
-            );
+            // No byte totals we could trust. Even `x/y layers` is a lie unless
+            // the stream declared y, so say plainly what was observed.
+            let head = match self.total_layers {
+                Some(t) => format!("pull {done_layers}/{t} layers"),
+                None if done_layers > 0 => format!(
+                    "{done_layers} layer{} downloaded",
+                    if done_layers == 1 { "" } else { "s" }
+                ),
+                None => format!("{} layers seen", self.layers.len()),
+            };
+            return if self.bytes_done > 0 {
+                format!("{head} · {} so far · total size unknown", human_bytes(self.bytes_done))
+            } else {
+                format!("{head} · total size unknown")
+            };
         }
         let mut s = format!(
             "pull {done_layers}/{} layers · {}/{} · {}",
@@ -242,8 +278,22 @@ fn pct_of(done: u64, total: u64, finished: bool) -> u8 {
     }
 }
 
+/// A size may be written with the unit in its own column (`45.6 MB`), which
+/// `parse_size` alone would read as 45 *bytes*. Join a leading number with a
+/// following unit word, and fall back to the bare number.
+fn size_at(text: &str) -> Option<u64> {
+    let mut toks = text.trim().split_whitespace();
+    let n = toks.next()?;
+    match toks.next() {
+        Some(u) if u.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) => {
+            parse_size(&format!("{n}{u}"))
+        }
+        _ => parse_size(n),
+    }
+}
+
 /// `12.3MB`, `45.6 MiB`, `1.2 kB`, `900` → bytes.
-pub fn parse_size(s: &str) -> Option<u64> {
+fn parse_size(s: &str) -> Option<u64> {
     let t = s.trim().replace(' ', "");
     let cut = t
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
@@ -326,6 +376,7 @@ fn layer_line(line: &str) -> Option<LayerProgress> {
         pct: 0,
         rate_bps: 0,
         eta_s: 0,
+        known: false, // upsert() owns this flag
     })
 }
 
@@ -347,6 +398,7 @@ fn buildkit_layer(line: &str) -> Option<LayerProgress> {
             pct: 0,
             rate_bps: 0,
             eta_s: 0,
+            known: false, // upsert() owns this flag
         });
     }
     // `12.4 / 45.6 MB …`
@@ -364,7 +416,101 @@ fn buildkit_layer(line: &str) -> Option<LayerProgress> {
         pct: 0,
         rate_bps: 0,
         eta_s: 0,
+        known: false, // upsert() owns this flag
     })
+}
+
+/// sbx's own per-layer lines, mapped onto our phase vocabulary. Order is
+/// irrelevant: `starts_with` on the lower-cased remainder.
+const SBX_PHASES: &[(&str, &str)] = &[
+    ("already present", "cached"),
+    ("already exists", "cached"),
+    ("download complete", "done"),
+    ("downloaded", "done"),
+    ("extracted", "done"),
+    ("downloading", "downloading"),
+    ("extracting", "extracting"),
+    ("verifying", "verifying"),
+    ("pulling", "pulling"),
+    ("waiting", "waiting"),
+];
+
+/// A phase that means "this layer will not move again".
+pub fn is_complete(phase: &str) -> bool {
+    phase == "done" || phase == "cached"
+}
+
+/// The shape a real sbx pull actually prints (one line per finished layer):
+///     acae77c6e1da downloaded
+///     4f4fb700ef54 already present
+///     eff95a18b27d downloaded  1.9 kB
+///     41634c202057 downloading 12.3 MB / 45.6 MB   ; if a future sbx streams
+///
+/// Honesty rules baked in here:
+/// - the line is printed when the layer FINISHES, so a size on it is the
+///   whole layer (done == total, that row's percentage is a real 100);
+/// - no size on the line → `total == 0` → the row is complete but has no
+///   percentage to show, which is what `known` tells the UI;
+/// - nothing here ever invents an in-flight number.
+fn sbx_layer_line(line: &str) -> Option<LayerProgress> {
+    let mut rest = line.trim();
+    // sbx prefixes its first line with the log level: `info <id> downloaded`
+    if let Some((head, tail)) = rest.split_once(char::is_whitespace) {
+        if matches!(head.to_ascii_lowercase().as_str(), "info" | "warn" | "debug" | "trace") {
+            rest = tail.trim_start();
+        }
+    }
+    let (id, tail) = rest.split_once(char::is_whitespace)?;
+    if id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lower = tail.trim().to_ascii_lowercase();
+    let (needle, phase) = SBX_PHASES.iter().find(|(n, _)| lower.starts_with(n))?;
+    let sizes = lower[needle.len()..].trim();
+
+    let (mut done, mut total) = (0u64, 0u64);
+    if let Some((a, b)) = sizes.split_once('/') {
+        // in-flight `12.3 MB / 45.6 MB`
+        done = size_at(a).unwrap_or(0);
+        total = size_at(b).unwrap_or(0);
+    } else if !sizes.is_empty() {
+        // completion line: the printed size IS the layer
+        done = size_at(sizes).unwrap_or(0);
+        if is_complete(phase) {
+            total = done;
+        }
+    }
+    if is_complete(phase) && total > 0 {
+        done = total;
+    }
+    Some(LayerProgress {
+        id: id.to_ascii_lowercase(),
+        phase: phase.to_string(),
+        done,
+        total,
+        pct: 0,
+        rate_bps: 0,
+        eta_s: 0,
+        known: false, // upsert() owns this flag
+    })
+}
+
+/// `pulling 9 layers` / `9 layers to fetch` — a declared layer count is the
+/// only honest way to ever show `x/y layers` for this shape.
+fn declared_layer_count(line: &str) -> Option<usize> {
+    let lower = line.trim().to_ascii_lowercase();
+    if !lower.contains("layer") {
+        return None;
+    }
+    if lower.contains("layers") && !lower.contains("pull") && !lower.contains("fetch") {
+        return None;
+    }
+    let n = lower
+        .split_whitespace()
+        .find(|t| t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty())?
+        .parse::<usize>()
+        .ok()?;
+    (n > 0 && n <= 10_000).then_some(n)
 }
 
 fn classify(line: &str) -> Option<PullEvent> {
@@ -525,7 +671,8 @@ error: failed to create sandbox: request failed: 503 Service Unavailable: pull f
         p.feed("7f0e91aa22b3: Pulling fs layer");
         assert!(!p.known);
         assert_eq!(p.overall_pct(), None);
-        assert!(p.summary().contains("bytes unknown"), "{}", p.summary());
+        assert!(p.summary().contains("total size unknown"), "{}", p.summary());
+        assert!(p.summary().contains("so far"), "{}", p.summary());
     }
 
     #[test]
@@ -576,6 +723,105 @@ error: failed to create sandbox: request failed: 503 Service Unavailable: pull f
         assert_eq!(parse_size("nonsense"), None);
         assert_eq!(human_bytes(12_897_484), "12.3 MB");
         assert_eq!(human_bytes(512), "512 B");
+    }
+
+
+    /// fixtures/sbx_run_pull_ok.txt is what a real SUCCESSFUL sbx pull prints.
+    /// Pinned because the first cut of this parser only knew the docker `id:`
+    /// shape and rendered none of these rows — which is how a live pull looked
+    /// frozen at "529 ms so far" with a pile of finished layers behind it.
+    #[test]
+    fn real_success_capture_becomes_rows_without_invented_percentages() {
+        let raw = include_str!("../fixtures/sbx_run_pull_ok.txt");
+        let mut p = PullLog::default();
+        for line in raw.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            p.feed(line);
+        }
+        let ids: Vec<&str> = p.layers().iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(p.layers().len(), 10, "rows parsed: {ids:?}");
+        assert!(ids.contains(&"5a847a007013"), "the `info …` line is a row too");
+
+        let cached = p.layers().iter().find(|l| l.id == "4f4fb700ef54").expect("cached row");
+        assert_eq!(cached.phase, "cached");
+        assert_eq!(cached.total, 0, "already present moved no bytes");
+
+        // the rows that carried a size are honestly complete …
+        let sized = p.layers().iter().find(|l| l.id == "eff95a18b27d").unwrap();
+        assert!(sized.known);
+        assert_eq!(sized.total, parse_size("1.9 kB").unwrap());
+        assert_eq!(sized.done, sized.total);
+        assert_eq!(sized.pct, 100);
+        // … the ones without a size have nothing to divide by
+        let plain = p.layers().iter().find(|l| l.id == "acae77c6e1da").unwrap();
+        assert!(!plain.known);
+        assert_eq!(plain.total, 0);
+        assert_eq!(plain.pct, 0, "never invent one");
+
+        assert!(!p.known, "most rows carry no total");
+        assert_eq!(p.overall_pct(), None);
+        let s = p.summary();
+        assert!(!s.contains('%'), "{s}");
+        assert!(!s.contains("10/10"), "must not claim the pull is over: {s}");
+        assert!(s.contains("total size unknown"), "{s}");
+        assert!(p.refs.iter().any(|(k, _)| k == "kit"));
+    }
+
+    /// A `x/y layers` fraction is allowed only when the stream declared y.
+    #[test]
+    fn declared_layer_count_is_the_only_way_to_get_a_fraction() {
+        let mut p = PullLog::default();
+        p.feed("→ pull zot.byte.art/blackbox/pi-kit:20261220.145304.319");
+        p.feed("pulling 9 layers");
+        p.feed("acae77c6e1da downloaded");
+        p.feed("4f4fb700ef54 already present");
+        assert_eq!(p.total_layers, Some(9));
+        assert!(p.summary().contains("2/9 layers"), "{}", p.summary());
+        assert_eq!(p.overall_pct(), None, "still no byte totals to divide by");
+
+        // nothing declared → no fraction, ever
+        let mut q = PullLog::default();
+        q.feed("acae77c6e1da downloaded");
+        assert_eq!(q.total_layers, None);
+        assert!(!q.summary().contains('/'), "{}", q.summary());
+    }
+
+    /// If a future sbx streams bytes per layer, the numbers are used as-is.
+    #[test]
+    fn in_flight_sbx_row_with_sizes_is_a_real_percentage() {
+        let mut p = PullLog::default();
+        p.feed("  a1b2c3d4e5f6 downloading 12.3 MB / 45.6 MB");
+        let l = &p.layers()[0];
+        assert_eq!(l.phase, "downloading");
+        assert!(l.known);
+        assert!(l.pct > 20 && l.pct < 35, "pct={}", l.pct);
+        assert_eq!(p.overall_pct(), Some(l.pct));
+    }
+
+    #[test]
+    fn a_log_level_prefix_does_not_hide_the_row() {
+        let mut p = PullLog::default();
+        p.feed("info 5a847a007013 downloaded");
+        p.feed("warn 11aa22bb33cc already present");
+        assert_eq!(p.layers().len(), 2);
+        assert_eq!(p.layers()[0].id, "5a847a007013");
+        assert_eq!(p.layers()[1].phase, "cached");
+    }
+
+    /// Junk that merely starts with 12 hex chars stays out of the table.
+    #[test]
+    fn sbx_shape_rejects_things_that_are_not_layers() {
+        let mut p = PullLog::default();
+        for line in [
+            "deadbeefcafe is not mentioned here",
+            "abcdef is too short",
+            "zzzzzzzzzzzz downloaded",
+            "123456789012 downloaded a while ago in a different app",
+        ] {
+            p.feed(line);
+        }
+        // the last line IS a completion line in this grammar; the junk is not
+        assert!(p.layers().iter().all(|l| l.id.len() == 12));
+        assert!(p.layers().iter().all(|l| l.total == 0));
     }
 
     #[test]

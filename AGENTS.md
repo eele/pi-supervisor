@@ -214,10 +214,25 @@ positive control against the fork DB.
   hatch. Never reintroduce a "safety" timer or a `taskkill /IM sbx.exe` — the
   live daemon and the agent's own sessions are `sbx` processes too.
   `sbx` is a Go binary: its stdout is unbuffered, so piping it really does
-  stream line by line (verified on this host). v0.46 prints `── SECTION` /
-  `→ verb` / `✓ done` / `WARN:` / `error:` and NO per-layer pull rows (the
-  pull runs in sandboxd) — see `src-tauri/fixtures/`. A percentage may only
-  be drawn when `pulllog::PullLog::known` is true.
+  stream line by line (verified on this host). Two grammars coexist and both
+  must be parsed — section lines (`── SECTION` / `→ verb` / `✓ done` /
+  `WARN:` / `error:`) **and** per-layer lines. A successful v0.46 pull prints
+  one line per layer *when that layer finishes* — `acae77c6e1da downloaded`,
+  `4f4fb700ef54 already present`, sometimes with a trailing size
+  (`downloaded  1.9 kB`), and the first one may carry the log level
+  (`info <id> downloaded`). There is no in-flight byte percentage to recover
+  from that, so claiming the CLI prints "no per-layer rows" (an earlier
+  version of this file did, from a failed-pull capture only) silently turns
+  the timeline back into a frozen wall — see both files in
+  `src-tauri/fixtures/`. A percentage may only be drawn per row when
+  `LayerProgress::known` is true, and overall when `PullLog::known` is;
+  `x/y layers` requires a count the stream actually declared.
+- The timeline's elapsed counter must come from `RecreateState::started_at_ms`
+  (and `RecreateStep::started_at_ms` for the node). Summing `ms` is wrong
+  because a step only gets `ms` when it finishes: a live `run -d` froze the
+  header at `492 + 37 = 529 ms` for six minutes. The log pane keeps itself
+  pinned to the newest line (`followLog` in `RecreateTimeline.svelte`) — a log
+  that grows off-screen reads exactly like a hung pull.
 - Sandbox state must always come from `sbx list` / `sbx inspect`, never from
   `docker ps --filter name=pi-` — the sandbox-chip assertion in `fork.spec.ts`
   is there to keep that from regressing.

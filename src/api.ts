@@ -31,8 +31,13 @@ export interface RecreateMock {
   tick: number;
   error: string | null;
   cancelled: boolean;
-  /** "docker" once the mock stream has emitted per-layer rows */
+  /** per-layer shape the mock stream emits: "docker" | "sbx" | "none" */
   layers: string;
+  /** set once the caller pinned a shape; until then the stream auto-advances
+   * from "none" to "docker" the way a real pull would */
+  layersPinned?: boolean;
+  /** freeze the frame counter (the wall clock keeps running on purpose) */
+  hold?: boolean;
   last: RecreateLast | null;
 }
 
@@ -211,6 +216,8 @@ if (typeof window !== "undefined" && !isTauri()) {
     },
     setRecreate: (st) => {
       Object.assign(MOCK.recreate, st);
+      // pinning a shape stops the stream from drifting to another grammar
+      if (st.layers !== undefined) MOCK.recreate.layersPinned = true;
     },
     reset: () => void location.reload(),
   };
@@ -267,6 +274,9 @@ export async function cancelRecreate(): Promise<void> {
 }
 
 /** Mock fixture layers: 4 layers, totals known, advancing with `tick`. */
+/** Frozen origin of the mock clock: every mock frame is derived from it. */
+const MOCK_T0 = Date.now();
+
 const MOCK_LAYER_IDS = ["a1b2c3d4e5f6", "7f0e91aa22b3", "c0ffee123456", "deadbeef0001"];
 const MOCK_LAYER_TOTALS = [45_600_000, 88_400_000, 12_897_280, 3_200_000];
 
@@ -286,9 +296,57 @@ function mockLayers(tick: number): LayerProgress[] {
       pct: p <= 0 ? 0 : Math.min(100, Math.round(p * 100)),
       rateBps: phase === "downloading" ? 12_400_000 : 0,
       etaS: phase === "downloading" ? Math.max(1, Math.round((total - done) / 12_400_000)) : 0,
+      known: true,
     };
   });
 }
+
+/**
+ * Mirror of `pulllog::sbx_layer_line` for MOCK_SBX_LAYER_LINES below: a size
+ * on the line means the row is known and complete, no size means complete
+ * but with nothing to put a percentage on. Never invent one here.
+ */
+function mockSbxLayers(tick: number): LayerProgress[] {
+  const rows: Array<[string, string, number]> = [
+    ["acae77c6e1da", "done", 0],
+    ["2aa292c89d82", "done", 0],
+    ["8f0e85e7e561", "done", 0],
+    ["4f4fb700ef54", "cached", 0],
+    ["eff95a18b27d", "done", 1_946],
+    ["41634c202057", "done", 6_963],
+    ["4bef6720c412", "done", 0],
+    ["fbbf36056b16", "done", 0],
+    ["775896cc4382", "done", 0],
+    ["5a847a007013", "done", 0],
+  ];
+  const seen = Math.max(0, Math.min(rows.length, tick - 6));
+  return rows.slice(0, seen).map(([id, phase, size]) => ({
+    id,
+    phase,
+    done: size,
+    total: size,
+    pct: size > 0 ? 100 : 0,
+    rateBps: 0,
+    etaS: 0,
+    known: size > 0,
+  }));
+}
+
+/** The grammar a real 2026-12-20 sbx pull printed (fixtures/sbx_run_pull_ok.txt). */
+const MOCK_SBX_LAYER_LINES = [
+  "info 5a847a007013 downloaded",
+  "  acae77c6e1da downloaded",
+  "  2aa292c89d82 downloaded",
+  "  8f0e85e7e561 downloaded",
+  "  4f4fb700ef54 already present",
+  "  eff95a18b27d downloaded  1.9 kB",
+  "  41634c202057 downloaded  6.8 kB",
+  "  4bef6720c412 downloaded",
+  "  fbbf36056b16 downloaded",
+  "  775896cc4382 downloaded",
+  "  9c1d2e3f4a5b downloaded",
+  "  b6a7c8d9e0f1 downloaded",
+];
 
 const MOCK_RUN_LOG = [
   "── RESOLVE SETUP",
@@ -301,14 +359,19 @@ const MOCK_RUN_LOG = [
   "7f0e91aa22b3: Downloading  12.3MB/45.6MB",
   "c0ffee123456: Extracting   34MB/88.4MB",
   "Status: Downloaded newer image",
+  ...MOCK_SBX_LAYER_LINES,
 ];
 
 export async function getRecreateState(): Promise<RecreateState> {
   if (isTauri()) return invoke<RecreateState>("get_recreate_state");
   const m = MOCK.recreate;
   if (m.active) {
-    m.tick += 1;
-    if (m.tick >= 8) m.layers = "docker";
+    // `hold` keeps the frame frozen so a test can watch wall-clock-driven
+    // behaviour (the ticking header) without the run marching on underneath.
+    if (!m.hold) m.tick += 1;
+    // an unpinned mock follows the real stream's arc: sections first, then
+    // per-layer rows; whatever a test pinned stays pinned.
+    if (m.tick >= 8 && !m.layersPinned) m.layers = "docker";
     if (m.tick >= RECREATE_STEPS.length + 12) {
       m.active = false;
       m.last = {
@@ -342,24 +405,45 @@ export async function getRecreateState(): Promise<RecreateState> {
       : t > i + 1 ? ("done" as const) : t === i + 1 ? ("active" as const) : ("pending" as const);
     const isRun = i === runIdx;
     const done = isRun && (status === "done" || m.tick >= RECREATE_STEPS.length + 12);
-    const layers = isRun && m.layers === "docker" ? mockLayers(t) : [];
+    const layers = !isRun
+      ? []
+      : m.layers === "sbx"
+        ? mockSbxLayers(t)
+        : m.layers === "docker"
+          ? mockLayers(t)
+          : [];
     return {
       label,
       status,
       ms: status === "done" || status === "skipped" ? (isRun ? 380_000 : 1_200 + i * 400) : 0,
-      detail: isRun && layers.length
+      // the running step's clock: MOCK_T0 + i steps, so the header and the
+      // node both tick while nothing has finished yet
+      startedAtMs: status === "pending" ? 0 : MOCK_T0 + i * 250,
+      detail: isRun && m.layers === "sbx" && layers.length
+        ? `${layers.length} layers downloaded · total size unknown`
+        : isRun && layers.length
         ? `pull ${layers.filter((l) => l.phase === "done").length}/${layers.length} layers · 12.4 MB/s`
         : i === 1 && status === "done"
           ? "zot.byte.art/blackbox/pi-kit:20261220.145304.319"
           : status === "skipped" ? "stopped by user" : "",
       log: isRun && t > 6 ? MOCK_RUN_LOG.slice(0, Math.min(MOCK_RUN_LOG.length, t - 5)) : [],
       layers,
-      layersKnown: layers.length > 0,
+      // mirror of PullLog::known — percentages are trustworthy only when
+      // EVERY row declares a total; one sizeless layer makes the whole
+      // aggregate unknown (the Rust side is tested on exactly this).
+      layersKnown: layers.length > 0 && layers.every((l) => l.known),
       // keep the mock's own view of `done` for the finished-run case
       ...(done ? {} : {}),
     };
   });
-  return { active: m.active, steps, error: m.error, cancelled: m.cancelled, last: m.last };
+  return {
+    active: m.active,
+    startedAtMs: m.tick > 0 ? MOCK_T0 : 0,
+    steps,
+    error: m.error,
+    cancelled: m.cancelled,
+    last: m.last,
+  };
 }
 
 function mockDiagnosticsText(st: RecreateState): string {

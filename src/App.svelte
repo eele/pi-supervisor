@@ -66,6 +66,7 @@
   });
   let recreate = $state<RecreateState>({
     active: false,
+    startedAtMs: 0,
     steps: [],
     error: null,
     cancelled: false,
@@ -491,12 +492,15 @@
     try {
       await recreateSandbox();
       // Prime the timeline immediately (real frames arrive on the 400 ms poll).
+      const t0 = Date.now();
       recreate = {
         active: true,
+        startedAtMs: t0,
         steps: RECREATE_STEP_LABELS.map((label, i) => ({
           label,
           status: i === 0 ? ("active" as const) : ("pending" as const),
           ms: 0,
+          startedAtMs: i === 0 ? t0 : 0,
           detail: "",
           log: [],
           layers: [],

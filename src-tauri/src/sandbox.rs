@@ -118,14 +118,22 @@ struct Track {
 impl Track {
     fn begin(&self, i: usize) {
         let mut r = self.st.recreate.lock().unwrap();
+        if r.started_at_ms == 0 {
+            r.started_at_ms = now_ms();
+        }
         if let Some(s) = r.steps.get_mut(i) {
             s.status = "active".into();
+            // the live duration the UI ticks from; `ms` only lands on done()
+            s.started_at_ms = now_ms();
         }
     }
 
     fn line(&self, i: usize, line: &str) {
         let mut r = self.st.recreate.lock().unwrap();
         if let Some(s) = r.steps.get_mut(i) {
+            if s.started_at_ms == 0 {
+                s.started_at_ms = now_ms();
+            }
             if s.log.len() >= MAX_STEP_LOG {
                 s.log.remove(0);
             }
@@ -235,12 +243,14 @@ fn run_recreate(st: &Arc<AppState>) {
         r.active = true;
         r.error = None;
         r.cancelled = false;
+        r.started_at_ms = now_ms();
         r.steps = STEP_LABELS
             .iter()
             .map(|l| RecreateStep {
                 label: l.to_string(),
                 status: "pending".into(),
                 ms: 0,
+                started_at_ms: 0,
                 detail: String::new(),
                 log: Vec::new(),
                 layers: Vec::new(),
@@ -400,7 +410,7 @@ fn recreate_flow(st: &Arc<AppState>, cfg: &AppConfig, track: &Track) -> Flow {
     }
     let mut run = stream_run(&run_args, &cancel, track, 2, &mut pl);
     finished.set(true);
-    layers = if pl.layers().is_empty() { "none".into() } else { "docker".into() };
+    layers = layer_note(&pl);
 
     // Fresh machines ship kit.allowedSources=["docker.io/"] only, so the zot
     // kit is rejected by CLIENT-SIDE policy. Self-heal exactly the way the
@@ -418,7 +428,7 @@ fn recreate_flow(st: &Arc<AppState>, cfg: &AppConfig, track: &Track) -> Flow {
                 }
             }
             finished.set(true);
-            layers = if pl.layers().is_empty() { "none".into() } else { "docker".into() };
+            layers = layer_note(&pl);
         }
     }
 
@@ -498,6 +508,19 @@ fn recreate_flow(st: &Arc<AppState>, cfg: &AppConfig, track: &Track) -> Flow {
 
 fn elapsed_ms(t: Instant) -> u64 {
     t.elapsed().as_millis() as u64
+}
+
+/// What the pull actually produced, for the persisted record: a layer count,
+/// never a runtime name we did not observe.
+fn layer_note(pl: &PullLog) -> String {
+    let n = pl.layers().len();
+    if n == 0 {
+        "none".into()
+    } else if pl.known {
+        format!("{n} layers, sizes known")
+    } else {
+        format!("{n} layers, sizes unknown")
+    }
 }
 
 fn now_ms() -> u64 {
@@ -732,6 +755,52 @@ pub fn spawn_prober(st: &Arc<AppState>) {
 mod tests {
     use super::*;
 
+    /// The header ticks from `started_at_ms`, not from the sum of finished
+    /// steps: that sum is what froze a live pull at "529 ms so far" while the
+    /// `run -d` step was still going.
+    #[test]
+    fn begin_stamps_the_clocks_the_ui_ticks_from() {
+        let st = AppState::new(AppConfig::default(), false);
+        {
+            let mut r = st.recreate.lock().unwrap();
+            r.active = true;
+            r.steps = STEP_LABELS
+                .iter()
+                .map(|l| RecreateStep {
+                    label: l.to_string(),
+                    status: "pending".into(),
+                    ms: 0,
+                    started_at_ms: 0,
+                    detail: String::new(),
+                    log: Vec::new(),
+                    layers: Vec::new(),
+                    layers_known: false,
+                })
+                .collect();
+        }
+        let track = Track { st: st.clone() };
+        track.begin(2);
+        let r = st.recreate.lock().unwrap();
+        assert!(r.started_at_ms > 0, "run-level clock for the header");
+        assert!(r.steps[2].started_at_ms > 0, "the running node ticks too");
+        assert_eq!(r.steps[0].started_at_ms, 0, "never started, never stamped");
+        assert_eq!(r.steps[2].ms, 0, "duration only lands when the step ends");
+    }
+
+    /// The layer note in the persisted record says what was really seen.
+    #[test]
+    fn layer_note_reports_counts_not_runtime_names() {
+        let mut pl = PullLog::default();
+        assert_eq!(layer_note(&pl), "none");
+        pl.feed("acae77c6e1da downloaded");
+        assert_eq!(layer_note(&pl), "1 layers, sizes unknown");
+        pl.feed("eff95a18b27d downloaded  1.9 kB");
+        assert_eq!(layer_note(&pl), "2 layers, sizes unknown", "one sized row is not all rows");
+        let mut q = PullLog::default();
+        q.feed("a1b2c3d4e5f6: Downloading  12.3MB/45.6MB");
+        assert_eq!(layer_note(&q), "1 layers, sizes known");
+    }
+
     #[test]
     fn parses_running_inspect() {
         let text = "  Name:           pi-ai\n  Kits:           zot.byte.art/blackbox/pi-kit:20261025.184126.782\n  State:          running (2h 17m)\n  Workspace:      C:\\Users\\ele\\Tea\n";
@@ -804,6 +873,7 @@ host-ps-key = abcdef0123456789abcdef0123456789\n\
                 label: "run -d".into(),
                 status: "error".into(),
                 ms: 61_000,
+                started_at_ms: 0,
                 detail: "503 pull failed".into(),
                 log: vec!["WARN: image pull failed on the network".into()],
                 layers: vec![],

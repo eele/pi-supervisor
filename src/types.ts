@@ -42,12 +42,19 @@ export interface LayerProgress {
   pct: number;
   rateBps: number;
   etaS: number;
+  /** this row's own totals are real. sbx prints a size for only some layers,
+   * so a completed row can be genuinely finished and still have no size. */
+  known: boolean;
 }
 
 export interface RecreateStep {
   label: string;
   status: StepStatus;
   ms: number;
+  /** epoch ms when the step went active (0 = not started). The live duration
+   * of the RUNNING step is `now - startedAtMs`: `ms` only exists once the
+   * step finished, which is why summing `ms` froze the header mid-pull. */
+  startedAtMs: number;
   /** one-line summary (resolved tag, "pull 3/9 · 412 MB/780 MB · 12 MB/s") */
   detail: string;
   /** raw output tail, newest last */
@@ -72,6 +79,8 @@ export interface RecreateLast {
 
 export interface RecreateState {
   active: boolean;
+  /** epoch ms when this run started (0 = idle) — drives the ticking header */
+  startedAtMs: number;
   steps: RecreateStep[];
   error: string | null;
   /** the user pressed Stop (distinct from a failure) */

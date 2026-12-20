@@ -1,0 +1,37 @@
+# Real host capture — successful `sbx sandbox run` cold pull, 2026-12-20.
+# Transcribed from the live pi-supervisor timeline (user-reported run for the
+# pi-ai sandbox); the layer block is verbatim, the section block above/below
+# it is sbx v0.46's own grammar as captured in fixtures/sbx_run_pull_fail.txt.
+#
+# What this file pins down (the failure mode it was written for):
+#   * per-layer lines exist, but they are PRINTED WHEN THE LAYER FINISHES —
+#     there is no in-flight byte percentage anywhere in this stream;
+#   * a bare 12-hex id with NO colon, lower-case phase words, and a size on
+#     only some rows (`1.9 kB`), so most rows have nothing to divide by;
+#   * `already present` is a fourth word to honour (cached, zero bytes moved);
+#   * the very first line carries sbx's log level (`info `) in front of the id.
+── RESOLVE SETUP
+  resolving configuration…
+    sandbox    pi-ai
+    agent      pi-agent
+    kit        zot.byte.art/blackbox/pi-kit:20261220.145304.319
+    workspace  C:\Users\ele\Tea
+    cpu        8
+    memory     12.0 GiB
+  ✓ configuration resolved
+
+── PREPARE IMAGE
+  → pull zot.byte.art/blackbox/pi-kit:20261220.145304.319
+info 5a847a007013 downloaded
+  acae77c6e1da downloaded
+  2aa292c89d82 downloaded
+  8f0e85e7e561 downloaded
+  4f4fb700ef54 already present
+  eff95a18b27d downloaded  1.9 kB
+  41634c202057 downloaded  6.8 kB
+  4bef6720c412 downloaded
+  fbbf36056b16 downloaded
+  775896cc4382 downloaded
+
+── START SANDBOX
+  ✓ sandbox pi-ai created
