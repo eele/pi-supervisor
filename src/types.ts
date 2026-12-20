@@ -47,6 +47,26 @@ export interface LayerProgress {
   known: boolean;
 }
 
+/** The ONE bar: bytes + layers across the whole pull. Totals come from
+ * wherever they are actually knowable — the registry manifest first, the
+ * stream second — so `bytesTotal === 0` / `pct === -1` means "nobody told
+ * us", and the UI must then draw the stripe and print no number. */
+export interface Aggregate {
+  bytesDone: number;
+  bytesTotal: number;
+  layersDone: number;
+  layersTotal: number;
+  /** 0-100, or -1 = total unknown (indeterminate bar). */
+  pct: number;
+  rateBps: number;
+  /** seconds, 0 = not computable yet */
+  etaS: number;
+  /** where bytesTotal came from */
+  source: "manifest" | "stream" | "none" | string;
+  /** finished layers the manifest could not price (named, never hidden) */
+  unresolved: number;
+}
+
 export interface RecreateStep {
   label: string;
   status: StepStatus;
@@ -55,6 +75,8 @@ export interface RecreateStep {
    * of the RUNNING step is `now - startedAtMs`: `ms` only exists once the
    * step finished, which is why summing `ms` froze the header mid-pull. */
   startedAtMs: number;
+  /** the aggregate pull bar, once anything has been observed */
+  progress?: Aggregate | null;
   /** one-line summary (resolved tag, "pull 3/9 · 412 MB/780 MB · 12 MB/s") */
   detail: string;
   /** raw output tail, newest last */

@@ -10,7 +10,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::config::{AppConfig, RecreateLast};
-use crate::pulllog::PullLog;
+use crate::pulllog::{human_bytes, PullLog};
 use crate::state::{AppState, MAX_STEP_LOG, RecreateStep};
 use crate::{config, tokens, util, zot};
 
@@ -141,13 +141,16 @@ impl Track {
         }
     }
 
-    /// Snapshot of the pull parser (layer rows + one-line summary).
+    /// Snapshot of the pull parser (the aggregate bar + the layer table).
     fn pull(&self, i: usize, pl: &PullLog) {
         let mut r = self.st.recreate.lock().unwrap();
         if let Some(s) = r.steps.get_mut(i) {
             s.layers = pl.layers().to_vec();
             s.layers_known = pl.known;
             s.detail = pl.summary();
+            // One slot, overwritten every frame: progress repaints must not
+            // crowd the log tail out of MAX_STEP_LOG.
+            s.progress = Some(pl.aggregate());
         }
     }
 
@@ -185,7 +188,25 @@ impl Track {
     }
 }
 
+/// Ask the registry for the image manifest while the pull is already going.
+/// A detached thread and a channel: streaming never pauses to wait for it,
+/// and an unreachable registry costs one missed `try_recv`, not a stall.
+fn spawn_plan_query(
+    image: String,
+) -> std::sync::mpsc::Receiver<Result<crate::zot::Plan, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::zot::image_plan(&image));
+    });
+    rx
+}
+
 /// Stream `sbx run` into the timeline (step `i`): parser fed line by line.
+///
+/// The pull totals are fetched in parallel from the registry manifest (see
+/// `zot::image_plan`) as soon as sbx names the image, because streamed sbx
+/// output never prints a byte total: without the manifest the bar has no
+/// denominator and stays a stripe.
 fn stream_run(
     args: &[&str],
     cancel: &util::Flag,
@@ -193,8 +214,35 @@ fn stream_run(
     i: usize,
     pl: &mut PullLog,
 ) -> Result<util::Streamed, String> {
+    let mut plan_rx: Option<std::sync::mpsc::Receiver<Result<crate::zot::Plan, String>>> = None;
+    let mut plan_asked = false;
     util::sbx_stream(args, Some(cancel), &mut |l| {
+        if let Some(rx) = &plan_rx {
+            if let Ok(res) = rx.try_recv() {
+                plan_rx = None;
+                match res {
+                    Ok(p) => {
+                        track.line(
+                            i,
+                            &format!(
+                                "manifest: {} layers · {} total (read from the registry, not estimated)",
+                                p.layers.len(),
+                                human_bytes(p.total)
+                            ),
+                        );
+                        pl.set_plan(p.layers, p.total);
+                    }
+                    Err(e) => track.line(i, &format!("manifest totals unavailable — progress stays indeterminate: {e}")),
+                }
+            }
+        }
         pl.feed(l);
+        if !plan_asked {
+            if let Some(img) = pl.image_ref() {
+                plan_asked = true;
+                plan_rx = Some(spawn_plan_query(img.to_string()));
+            }
+        }
         track.line(i, l);
         track.pull(i, pl);
     })
@@ -251,6 +299,7 @@ fn run_recreate(st: &Arc<AppState>) {
                 status: "pending".into(),
                 ms: 0,
                 started_at_ms: 0,
+                progress: None,
                 detail: String::new(),
                 log: Vec::new(),
                 layers: Vec::new(),
@@ -771,6 +820,7 @@ mod tests {
                     status: "pending".into(),
                     ms: 0,
                     started_at_ms: 0,
+                    progress: None,
                     detail: String::new(),
                     log: Vec::new(),
                     layers: Vec::new(),
@@ -874,6 +924,7 @@ host-ps-key = abcdef0123456789abcdef0123456789\n\
                 status: "error".into(),
                 ms: 61_000,
                 started_at_ms: 0,
+                progress: None,
                 detail: "503 pull failed".into(),
                 log: vec!["WARN: image pull failed on the network".into()],
                 layers: vec![],

@@ -75,6 +75,14 @@ pub struct PullLog {
     window: Vec<Sample>,
     /// sbx's own key/value lines (kit/image/workspace…) for diagnostics.
     pub refs: Vec<(String, String)>,
+    /// (digest, compressed bytes) from the registry manifest, if it answered.
+    /// This is where the byte total comes from when the runtime does not
+    /// print one, and it is a real number read off the manifest, not an
+    /// estimate.
+    plan: Vec<(String, u64)>,
+    plan_total: u64,
+    /// seen layers the manifest could not price (id matched no digest).
+    pub unresolved: usize,
 }
 
 impl PullLog {
@@ -124,6 +132,17 @@ impl PullLog {
     }
 
     fn upsert(&mut self, mut l: LayerProgress) {
+        // A completion line that carries no size is not an unpriced layer when
+        // the manifest is in hand — it is a layer whose size we already knew
+        // before the pull started.
+        if l.total == 0 {
+            if let Some(sz) = self.price(&l.id) {
+                l.total = sz;
+                if is_complete(&l.phase) {
+                    l.done = sz;
+                }
+            }
+        }
         match self.layers.iter_mut().position(|x| x.id == l.id) {
             Some(i) => {
                 // Never walk a finished layer backwards, and never lose a
@@ -164,8 +183,102 @@ impl PullLog {
 
     fn recompute(&mut self) {
         self.bytes_done = self.layers.iter().map(|l| l.done).sum();
-        self.bytes_total = self.layers.iter().map(|l| l.total).sum();
-        self.known = !self.layers.is_empty() && self.layers.iter().all(|l| l.total > 0);
+        let observed_total = self.layers.iter().map(|l| l.total).sum();
+        // The manifest total is the floor: it knows about layers that have not
+        // printed a single byte yet, which the observed sum can never see.
+        self.bytes_total = self.plan_total.max(observed_total);
+        // A manifest that disagrees with the stream (extra attestation blob,
+        // cross-repo mount) must not print "1.2 GB / 730 MB".
+        if self.bytes_total > 0 && self.bytes_done > self.bytes_total {
+            self.bytes_done = self.bytes_total;
+        }
+        self.unresolved = self.layers.iter().filter(|l| l.total == 0).count();
+        self.known = self.bytes_total > 0
+            && (self.plan_total > 0 || (!self.layers.is_empty() && self.layers.iter().all(|l| l.total > 0)));
+    }
+
+    /// Price one sbx layer id (a 12-hex prefix of the digest) off the plan.
+    fn price(&self, id: &str) -> Option<u64> {
+        self.plan
+            .iter()
+            .find(|(d, _)| d.starts_with(id))
+            .map(|(_, size)| *size)
+            .filter(|s| *s > 0)
+    }
+
+    /// Adopt a registry manifest as the pull plan: totals at once, and every
+    /// row already seen gets the size its completion line never printed.
+    pub fn set_plan(&mut self, layers: Vec<(String, u64)>, total: u64) {
+        if layers.is_empty() {
+            return;
+        }
+        self.plan = layers;
+        self.plan_total = if total > 0 { total } else { self.plan.iter().map(|(_, s)| *s).sum() };
+        let count = self.plan.len();
+        self.total_layers = Some(match self.total_layers {
+            Some(t) if t >= count => t,
+            _ => count,
+        });
+        for i in 0..self.layers.len() {
+            if self.layers[i].total == 0 {
+                if let Some(sz) = self.price(&self.layers[i].id) {
+                    self.layers[i].total = sz;
+                    self.layers[i].known = true;
+                    if is_complete(&self.layers[i].phase) {
+                        self.layers[i].done = sz;
+                    }
+                    self.layers[i].pct = pct_of(self.layers[i].done, sz, false);
+                }
+            }
+        }
+        self.recompute();
+    }
+
+    /// The single-bar snapshot. `pct == -1` is the honest "I have no total"
+    /// signal for the bar (draw the stripe, print no number).
+    pub fn aggregate(&self) -> crate::state::Aggregate {
+        let layers_done = self.layers.iter().filter(|l| is_complete(&l.phase)).count();
+        // A half-known total is worse than none: `bytes_total` is the number
+        // under the bar, so it is published only when it can be trusted, and
+        // `pct == -1` sends the UI to the indeterminate stripe.
+        let (bytes_total, source) = if self.plan_total > 0 && self.known {
+            (self.bytes_total, "manifest")
+        } else if self.known && self.bytes_total > 0 {
+            (self.bytes_total, "stream")
+        } else {
+            (0, "none")
+        };
+        let pct = if bytes_total > 0 {
+            pct_of(self.bytes_done, bytes_total, false) as i8
+        } else {
+            -1
+        };
+        crate::state::Aggregate {
+            bytes_done: self.bytes_done,
+            bytes_total,
+            layers_done,
+            layers_total: if bytes_total > 0 {
+                self.total_layers.unwrap_or(0)
+            } else {
+                0
+            },
+            pct,
+            rate_bps: self.rate_bps(),
+            eta_s: self.eta_s(),
+            source: source.to_string(),
+            unresolved: self.unresolved,
+        }
+    }
+
+    /// The image sbx said it would pull (`image  zot…/pi-agent:tag`), which is
+    /// what a manifest plan has to be fetched for — the *kit* ref is a
+    /// different repo and pulling its manifest would describe the wrong bytes.
+    pub fn image_ref(&self) -> Option<&str> {
+        self.refs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "image")
+            .map(|(_, v)| v.as_str())
     }
 
     fn sample(&mut self) {
@@ -253,16 +366,25 @@ impl PullLog {
                 format!("{head} · total size unknown")
             };
         }
+        let denom = self.total_layers.unwrap_or(self.layers.len());
         let mut s = format!(
-            "pull {done_layers}/{} layers · {}/{} · {}",
-            self.layers.len(),
+            "pull {done_layers}/{denom} layers · {}/{}",
             human_bytes(self.bytes_done),
-            human_bytes(self.bytes_total),
-            human_bytes(self.rate_bps()) + "/s"
+            human_bytes(self.bytes_total)
         );
+        // "0 B/s" is not information; a rate only exists once bytes moved.
+        let rate = self.rate_bps();
+        if rate > 0 {
+            s.push_str(&format!(" · {}/s", human_bytes(rate)));
+        }
         let eta = self.eta_s();
         if eta > 0 {
             s.push_str(&format!(" · eta {eta} s"));
+        }
+        if self.unresolved > 0 {
+            // Do not hide a mismatch between the manifest and what printed:
+            // name it, the bar is still the manifest's own arithmetic.
+            s.push_str(&format!(" · {} not in manifest", self.unresolved));
         }
         s
     }
@@ -829,5 +951,86 @@ error: failed to create sandbox: request failed: 503 Service Unavailable: pull f
         let p = PullLog::default();
         assert_eq!(p.summary(), "");
         assert_eq!(p.overall_pct(), None);
+    }
+
+    /// A manifest digest, as the registry sends it (sbx prints 12 of the 64).
+    fn dig(prefix: &str) -> String {
+        format!("{}{}", prefix, "0".repeat(64 - prefix.len()))
+    }
+
+    #[test]
+    fn a_manifest_plan_prices_the_rows_that_print_no_size() {
+        let mut p = PullLog::default();
+        p.feed("acae77c6e1da downloaded");
+        p.feed("4f4fb700ef54 already present");
+        // nothing has told us a size yet: no total, no percentage
+        assert!(!p.known);
+        let a = p.aggregate();
+        assert_eq!((a.bytes_total, a.pct, a.source.as_str()), (0, -1, "none"));
+
+        p.set_plan(
+            vec![
+                (dig("acae77c6e1da"), 512_000_000),
+                (dig("4f4fb700ef54"), 101),
+                (dig("ff00ff00ff00"), 218_000_000), // not pulled yet
+            ],
+            730_000_101,
+        );
+        let a = p.aggregate();
+        assert_eq!(a.source, "manifest");
+        assert_eq!(a.bytes_total, 730_000_101, "the manifest is the denominator");
+        assert_eq!(a.bytes_done, 512_000_000 + 101);
+        assert_eq!((a.layers_done, a.layers_total), (2, 3));
+        assert_eq!(a.unresolved, 0);
+        assert!(a.pct > 60 && a.pct < 100, "pct {}", a.pct);
+        assert!(p.summary().starts_with("pull 2/3 layers · "), "{}", p.summary());
+        // cached counts as done bytes: that layer was already on disk
+        assert!(p.layers().iter().any(|l| l.id == "4f4fb700ef54" && l.known && l.total == 101));
+    }
+
+    #[test]
+    fn the_denominator_exists_before_a_single_layer_prints() {
+        let mut p = PullLog::default();
+        p.set_plan(vec![(dig("aabbccddeeff"), 1_000), (dig("112233445566"), 3_000)], 4_000);
+        let a = p.aggregate();
+        assert_eq!((a.bytes_done, a.bytes_total, a.layers_done, a.layers_total), (0, 4_000, 0, 2));
+        assert_eq!(a.pct, 0, "0 % of a known total is a fact, not a stripe");
+    }
+
+    #[test]
+    fn a_row_the_manifest_cannot_price_is_named_not_hidden() {
+        let mut p = PullLog::default();
+        p.set_plan(vec![(dig("acae77c6e1da"), 1_000)], 1_000);
+        p.feed("acae77c6e1da downloaded");
+        p.feed("deadbeefcafe downloaded"); // not in the manifest at all
+        let a = p.aggregate();
+        assert_eq!(a.unresolved, 1);
+        assert_eq!(a.bytes_total, 1_000, "clamped, never 1.0 kB / 1.0 kB of nonsense");
+        assert!(p.summary().contains("1 not in manifest"), "{}", p.summary());
+    }
+
+    #[test]
+    fn no_manifest_and_a_sizeless_row_publishes_no_partial_total() {
+        // This is the docker.io case: the registry never answered, one row
+        // carried a size, the other did not. A bar of `6.8 kB / 6.8 kB` would
+        // be a lie, so the total stays unpublished.
+        let mut p = PullLog::default();
+        p.feed("41634c202057 downloaded  6.8 kB");
+        p.feed("acae77c6e1da downloaded");
+        let a = p.aggregate();
+        assert_eq!((a.bytes_total, a.pct, a.source.as_str()), (0, -1, "none"));
+        assert!(a.bytes_done > 0, "bytes seen are still reported");
+        assert!(p.summary().contains("total size unknown"), "{}", p.summary());
+    }
+
+    #[test]
+    fn the_image_sbx_names_is_the_one_to_query() {
+        // The kit ref is a DIFFERENT repo; a manifest fetched for it would
+        // describe the wrong bytes.
+        let mut p = PullLog::default();
+        p.feed("  kit        zot.byte.art/blackbox/pi-kit:20261218.092933.308");
+        assert_eq!(p.image_ref(), None);
+        p.feed("     image        zot.byte.art/blackbox/pi-agent:20261218.092933.308");
+        assert_eq!(p.image_ref(), Some("zot.byte.art/blackbox/pi-agent:20261218.092933.308"));
     }
 }

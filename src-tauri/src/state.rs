@@ -59,7 +59,6 @@ pub struct LayerProgress {
 #[serde(rename_all = "camelCase")]
 pub struct RecreateStep {
     pub label: String,
-    pub status: String, // pending | active | done | error | skipped
     /// wall-clock ms of this step (0 until it finishes)
     #[serde(default)]
     pub ms: u64,
@@ -69,6 +68,12 @@ pub struct RecreateStep {
     /// finished step's total while a long pull was still going.
     #[serde(default)]
     pub started_at_ms: u64,
+    pub status: String, // pending | active | done | error | skipped
+    /// The ONE bar the user reads: bytes and layers across the whole pull,
+    /// with the totals coming from wherever they are actually knowable
+    /// (registry manifest > the stream itself). `None` = nothing seen yet.
+    #[serde(default)]
+    pub progress: Option<Aggregate>,
     /// one-line summary: resolved tag, "pull 3/9 · 412 MB/780 MB · 12 MB/s"…
     #[serde(default)]
     pub detail: String,
@@ -80,6 +85,33 @@ pub struct RecreateStep {
     /// true only when EVERY seen layer declares a total → percentages real
     #[serde(default)]
     pub layers_known: bool,
+}
+
+/// Aggregate pull progress for one step — the single-bar shape:
+/// `[███░] 170.3 MB / 730.0 MB · 42/44 layers · 12.4 MB/s · eta 45 s`.
+///
+/// Honesty contract with the UI: `bytes_total == 0` means nobody told us the
+/// size, and `pct == -1` says so in the only form a bar can express (draw the
+/// indeterminate stripe). Never substitute an estimate for either.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Aggregate {
+    pub bytes_done: u64,
+    /// 0 = unknown.
+    pub bytes_total: u64,
+    pub layers_done: usize,
+    /// 0 = unknown.
+    pub layers_total: usize,
+    /// 0-100, or -1 when the total is unknown.
+    pub pct: i8,
+    pub rate_bps: u64,
+    /// seconds, 0 = not computable (no rate or no total yet).
+    pub eta_s: u64,
+    /// where `bytesTotal` came from: "manifest" | "stream" | "none".
+    pub source: String,
+    /// layers we saw finish but could not price (id matched nothing in the
+    /// manifest): the bar stays honest by naming them instead of hiding them.
+    pub unresolved: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -234,6 +266,7 @@ mod tests {
             detail: "pull 3/9 layers".into(),
             log: vec!["── PREPARE IMAGE".into()],
             started_at_ms: 9_900,
+            progress: None,
             layers: vec![LayerProgress {
                 id: "a1b2c3d4e5f6".into(),
                 phase: "downloading".into(),
@@ -251,6 +284,7 @@ mod tests {
         assert!(json.contains("\"rateBps\":5"), "{json}");
         assert!(json.contains("\"label\":\"run -d\""), "{json}");
         assert!(json.contains("\"startedAtMs\":9900"), "{json}");
+        assert!(json.contains("\"progress\":null"), "{json}");
         assert!(json.contains("\"known\":true"), "{json}");
         let back: RecreateStep =
             serde_json::from_str(r#"{"label":"rm","status":"done"}"#).unwrap();

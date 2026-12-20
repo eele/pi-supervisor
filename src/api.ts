@@ -3,6 +3,7 @@ import type {
   PsOpFull,
   PsOpsPage,
   PsOpRow,
+  Aggregate,
   LayerProgress,
   RecreateLast,
   RecreateState,
@@ -38,6 +39,9 @@ export interface RecreateMock {
   layersPinned?: boolean;
   /** freeze the frame counter (the wall clock keeps running on purpose) */
   hold?: boolean;
+  /** "the registry answered with a manifest" (default true). false puts the
+   * bar back in the indeterminate shape: no totals, no percentage. */
+  plan?: boolean;
   last: RecreateLast | null;
 }
 
@@ -302,11 +306,41 @@ function mockLayers(tick: number): LayerProgress[] {
 }
 
 /**
- * Mirror of `pulllog::sbx_layer_line` for MOCK_SBX_LAYER_LINES below: a size
- * on the line means the row is known and complete, no size means complete
- * but with nothing to put a percentage on. Never invent one here.
+ * The registry manifest the backend asks for (`zot::image_plan`): layer
+ * digest prefix + compressed size, from a real 44-layer / ~730 MB kit pull.
+ * The mock prices rows through it exactly like `PullLog::set_plan`, so a
+ * completion line that carries no size still gets the size the manifest
+ * declared. `plan: false` in a test means "the registry did not answer" and
+ * takes the UI back to the indeterminate shape.
  */
-function mockSbxLayers(tick: number): LayerProgress[] {
+const MOCK_PLAN: Array<[string, number]> = [
+  ["5a847a007013", 1_417_319],
+  ["acae77c6e1da", 1_946],
+  ["2aa292c89d82", 101],
+  ["8f0e85e7e561", 6_860_000],
+  ["4f4fb700ef54", 6_963],
+  ["eff95a18b27d", 1_946],
+  ["41634c202057", 6_963],
+  ["4bef6720c412", 302_113_000],
+  ["fbbf36056b16", 5_400_000],
+  ["775896cc4382", 7_700_000],
+  ["9c1d2e3f4a5b", 210_000_000],
+  ["b6a7c8d9e0f1", 188_743_680],
+];
+/** layers the manifest declares but the stream has not printed yet */
+const MOCK_PLAN_PENDING = 32;
+const MOCK_PLAN_PENDING_BYTES = 6_400_000;
+const MOCK_PLAN_TOTAL =
+  MOCK_PLAN.reduce((a, [, s]) => a + s, 0) + MOCK_PLAN_PENDING_BYTES;
+const MOCK_PLAN_LAYERS = MOCK_PLAN.length + MOCK_PLAN_PENDING;
+
+/**
+ * Mirror of `pulllog::sbx_layer_line` for MOCK_SBX_LAYER_LINES below: a size
+ * on the line means the row came with one; without a size the manifest's own
+ * number is used, and only when THAT is missing too does the row stay
+ * unpriced. Never invent a number here.
+ */
+function mockSbxLayers(tick: number, plan: boolean): LayerProgress[] {
   const rows: Array<[string, string, number]> = [
     ["acae77c6e1da", "done", 0],
     ["2aa292c89d82", "done", 0],
@@ -318,18 +352,61 @@ function mockSbxLayers(tick: number): LayerProgress[] {
     ["fbbf36056b16", "done", 0],
     ["775896cc4382", "done", 0],
     ["5a847a007013", "done", 0],
+    ["9c1d2e3f4a5b", "done", 0],
+    ["b6a7c8d9e0f1", "done", 0],
   ];
   const seen = Math.max(0, Math.min(rows.length, tick - 6));
-  return rows.slice(0, seen).map(([id, phase, size]) => ({
-    id,
-    phase,
-    done: size,
-    total: size,
-    pct: size > 0 ? 100 : 0,
+  return rows.slice(0, seen).map(([id, phase, size]) => {
+    let total = size;
+    if (total === 0 && plan) total = MOCK_PLAN.find(([d, s]) => d === id)?.[1] ?? 0;
+    const complete = phase === "done" || phase === "cached";
+    const done = total > 0 && complete ? total : size;
+    return {
+      id,
+      phase,
+      done,
+      total,
+      pct: total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0,
+      rateBps: 0,
+      etaS: 0,
+      known: total > 0,
+    };
+  });
+}
+
+/** Mirror of `PullLog::aggregate`. Totals come from the manifest when there
+ * is one, from the stream otherwise, and from nowhere if neither answered —
+ * which is `pct: -1`, not a guess. */
+function mockAggregate(
+  layers: LayerProgress[],
+  plan: boolean
+): Aggregate | null {
+  if (layers.length === 0) return null;
+  const complete = (l: LayerProgress) => l.phase === "done" || l.phase === "cached";
+  const layersDone = layers.filter(complete).length;
+  const unresolved = layers.filter((l) => l.total === 0).length;
+  const streamBytes = layers.reduce((a, l) => a + l.total, 0);
+  // Mirror of PullLog::known / PullLog::aggregate: publish a total only when
+  // it can be trusted (a manifest, or every row priced), otherwise 0 / -1.
+  const known =
+    plan || (layers.length > 0 && layers.every((l) => l.total > 0) && streamBytes > 0);
+  const source: Aggregate["source"] = !known ? "none" : plan ? "manifest" : "stream";
+  const bytesTotal = known ? (plan ? MOCK_PLAN_TOTAL : streamBytes) : 0;
+  let bytesDone = layers.reduce((a, l) => a + l.done, 0);
+  if (bytesTotal > 0 && bytesDone > bytesTotal) bytesDone = bytesTotal;
+  // No rate in the mock: the frame is static, so any throughput number would
+  // be invented. The UI hides the rate/eta segments at 0.
+  return {
+    bytesDone,
+    bytesTotal,
+    layersDone,
+    layersTotal: bytesTotal > 0 && plan ? MOCK_PLAN_LAYERS : 0,
+    pct: bytesTotal > 0 ? Math.min(99, Math.round((bytesDone * 100) / bytesTotal)) : -1,
     rateBps: 0,
     etaS: 0,
-    known: size > 0,
-  }));
+    source,
+    unresolved,
+  };
 }
 
 /** The grammar a real 2026-12-20 sbx pull printed (fixtures/sbx_run_pull_ok.txt). */
@@ -398,6 +475,7 @@ export async function getRecreateState(): Promise<RecreateState> {
     };
   }
   const t = m.tick;
+  const planOn = m.plan !== false;
   const steps = RECREATE_STEPS.map((label, i) => {
     const runIdx = 2;
     const status = m.cancelled && i >= runIdx
@@ -408,10 +486,13 @@ export async function getRecreateState(): Promise<RecreateState> {
     const layers = !isRun
       ? []
       : m.layers === "sbx"
-        ? mockSbxLayers(t)
+        ? mockSbxLayers(t, planOn)
         : m.layers === "docker"
           ? mockLayers(t)
           : [];
+    // docker rows carry their own totals (the stream declared them), so the
+    // mock reports them as source "stream" the way PullLog does.
+    const progress = isRun ? mockAggregate(layers, m.layers === "docker" ? false : planOn) : null;
     return {
       label,
       status,
@@ -419,10 +500,11 @@ export async function getRecreateState(): Promise<RecreateState> {
       // the running step's clock: MOCK_T0 + i steps, so the header and the
       // node both tick while nothing has finished yet
       startedAtMs: status === "pending" ? 0 : MOCK_T0 + i * 250,
-      detail: isRun && m.layers === "sbx" && layers.length
-        ? `${layers.length} layers downloaded · total size unknown`
-        : isRun && layers.length
-        ? `pull ${layers.filter((l) => l.phase === "done").length}/${layers.length} layers · 12.4 MB/s`
+      progress,
+      detail: isRun && progress
+        ? progress.bytesTotal > 0
+          ? `pull ${progress.layersDone}/${progress.layersTotal || layers.length} layers`
+          : `${progress.layersDone} layer${progress.layersDone === 1 ? "" : "s"} downloaded · total size unknown`
         : i === 1 && status === "done"
           ? "zot.byte.art/blackbox/pi-kit:20261220.145304.319"
           : status === "skipped" ? "stopped by user" : "",
@@ -431,7 +513,7 @@ export async function getRecreateState(): Promise<RecreateState> {
       // mirror of PullLog::known — percentages are trustworthy only when
       // EVERY row declares a total; one sizeless layer makes the whole
       // aggregate unknown (the Rust side is tested on exactly this).
-      layersKnown: layers.length > 0 && layers.every((l) => l.known),
+      layersKnown: layers.length > 0 && (planOn || layers.every((l) => l.known)),
       // keep the mock's own view of `done` for the finished-run case
       ...(done ? {} : {}),
     };

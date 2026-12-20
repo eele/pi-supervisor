@@ -934,6 +934,74 @@ body {
   word-break: break-word;
 }
 
+/* The aggregate pull bar: ONE bar for the whole step, bytes and layer count
+   beside it (the shape `sbx` itself paints on a terminal). */
+.recreate-timeline .tl-agg {
+  display: grid;
+  grid-template-columns: minmax(60px, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  margin-top: 5px;
+}
+.recreate-timeline .agg-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: #e6e6e6;
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+.recreate-timeline .agg-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(180deg, #6fb6f0 0%, #3d8ed8 100%);
+  transition: width 300ms ease;
+}
+.recreate-timeline .agg-bar.indet .agg-fill {
+  width: 100% !important;
+  background-image: linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.45) 25%, transparent 25%,
+    transparent 50%, rgba(255, 255, 255, 0.45) 50%,
+    rgba(255, 255, 255, 0.45) 75%, transparent 75%
+  );
+  background-size: 12px 12px;
+  animation: tl-stripe 0.8s linear infinite;
+}
+.recreate-timeline .agg-meta {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.recreate-timeline .agg-src {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+@media (max-width: 560px) {
+  .recreate-timeline .tl-agg {
+    grid-template-columns: 1fr;
+    gap: 3px;
+  }
+}
+/* Per-layer rows are diagnostics now: folded, so 44 of them never push the
+   log pane out of a short window. */
+.recreate-timeline .tl-fold {
+  margin-top: 4px;
+}
+.recreate-timeline .tl-fold > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.recreate-timeline .tl-fold > summary::-webkit-details-marker {
+  display: none;
+}
+.recreate-timeline .tl-fold > summary::before {
+  content: "▸ ";
+}
+.recreate-timeline .tl-fold[open] > summary::before {
+  content: "▾ ";
+}
+
 /* per-layer pull progress */
 .recreate-timeline .tl-layers {
   margin-top: 4px;

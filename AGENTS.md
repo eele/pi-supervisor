@@ -224,9 +224,20 @@ positive control against the fork DB.
   from that, so claiming the CLI prints "no per-layer rows" (an earlier
   version of this file did, from a failed-pull capture only) silently turns
   the timeline back into a frozen wall — see both files in
-  `src-tauri/fixtures/`. A percentage may only be drawn per row when
-  `LayerProgress::known` is true, and overall when `PullLog::known` is;
-  `x/y layers` requires a count the stream actually declared.
+  `src-tauri/fixtures/`. Because the pipe can never supply a denominator, the
+  bar's total comes from the **registry manifest**: `zot::image_plan` asks
+  `/v2/<repo>/manifests/<tag>` for the image **sbx named** (`PullLog::image_ref`,
+  i.e. `pi-agent`, *not* the `pi-kit` ref — a different repo, wrong bytes),
+  in a detached thread while the pull is already streaming, and
+  `PullLog::set_plan` prices the rows that printed no size. Never replace that
+  with a guess: `Aggregate.bytes_total` stays 0 and `pct` -1 when the manifest
+  did not answer (docker.io is unreachable on this host), which the UI must
+  draw as the indeterminate stripe. A per-layer row may only show a percentage
+  when `LayerProgress::known` is true; layers that finished with an id the
+  manifest does not list are counted in `Aggregate::unresolved` and **named**
+  in the summary, never absorbed into the arithmetic. The progress aggregate is
+  one overwritten slot per step (`RecreateStep::progress`) — appending repaint
+  frames to `log` would crowd the tail out of `MAX_STEP_LOG`.
 - The timeline's elapsed counter must come from `RecreateState::started_at_ms`
   (and `RecreateStep::started_at_ms` for the node). Summing `ms` is wrong
   because a step only gets `ms` when it finishes: a live `run -d` froze the

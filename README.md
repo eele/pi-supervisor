@@ -44,7 +44,7 @@ Recreate streams `sbx` output live (400 ms poll), one node per step:
 | --- | --- |
 | `rm` | the child's own words (a missing sandbox is not an error) |
 | `resolve latest kit` | the tag picked from `zot_repo` (zot down → `kit_fallback_tag`) |
-| `run -d` | one row per layer **as the runtime reports it**, plus the raw output tail. With byte totals: `id · 12.3 MB/45.6 MB · 12.4 MB/s · eta 30 s`. With sbx's real completion lines (`acae77c6e1da downloaded`, `eff95a18b27d downloaded  1.9 kB`): a full bar, the size when the line carried one, `already present` for a cached layer |
+| `run -d` | **one aggregate bar** for the whole pull — `170.3 MB / 730.0 MB · 42/44 layers` — plus the raw output tail, and a folded per-layer detail list for diagnostics |
 | `wait ready` | how long the VM/agent took to report `running` |
 | `push tokens` | token push result |
 
@@ -52,13 +52,20 @@ The header timer is the run's **live wall clock** (`recreate.startedAtMs`), not
 the sum of the steps that have finished — a still-running six-minute step must
 keep counting.
 
-Honesty rule: a percentage needs a real total. `sbx` v0.46 prints one line per
-layer **when that layer finishes**, and puts a size on only some of them, so
-those rows show "downloaded" (or "already present") with no numbers; a row that
-carried a size shows a real 100 %. The overall bar stays striped and
-indeterminate, and **no percentage is shown anywhere** unless the stream
-declared byte totals (`known`) or a layer count (`pulling 9 layers` →
-`pull 3/9 layers`).
+Where the bar's denominator comes from (`Aggregate.source`, shown beside the
+bar as `manifest`): streamed `sbx` output never prints a byte total — it paints
+its own bar only on a terminal and falls back to one line per **finished**
+layer in a pipe — so the totals are read from the **registry manifest**
+(`GET /v2/<repo>/manifests/<tag>`, layer sizes, in parallel with the pull, on
+the image sbx named rather than the kit). That is a number the registry knows,
+not an estimate.
+
+Honesty rule: a percentage needs a real total, and `bytesTotal` is published
+only when it can be trusted. With no manifest (docker.io is unreachable from
+this network) and some layer printing no size, the bar is striped,
+indeterminate, and says `total size unknown` — no number anywhere. Layers that
+finish with an id the manifest does not list are counted and **named**
+(`2 not in manifest`), never folded into the arithmetic.
 
 The log pane follows the tail as frames arrive; scroll up and it stops yanking
 you back, scroll back down and it follows again.

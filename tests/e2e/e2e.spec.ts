@@ -502,11 +502,14 @@ test("sbx completion rows show their size but never an invented percentage", asy
   await startRecreate(page);
   await page.evaluate(() =>
     // tick 14: eight rows in (two of them carrying a size) and the run has
-    // not reached the mock's "finished" frame yet
+    // not reached the mock's "finished" frame yet. `plan: false` is the
+    // docker.io shape: the registry never answered, so nobody knows the
+    // totals and the bar must stay a stripe with no number on it.
     (window as any).__mock.setRecreate({
       active: true,
       tick: 14,
       layers: "sbx",
+      plan: false,
       hold: true,
     })
   );
@@ -525,7 +528,45 @@ test("sbx completion rows show their size but never an invented percentage", asy
     "already present"
   );
   await expect(page.locator('[data-testid="layers-unknown-2"]')).toBeVisible();
+  await expect(page.locator('[data-testid="agg-unknown-2"]')).toBeVisible();
+  await expect(page.locator('[data-testid="agg-bar-2"]')).toHaveAttribute("data-pct", "-1");
+  // and the one bar the user reads prints no fraction either
+  await expect(page.locator('[data-testid="agg-meta-2"]')).not.toContainText(" / ");
   await expect(page.locator('[data-testid="step-detail-2"]')).toContainText(
     "total size unknown"
   );
+});
+
+test("the aggregate bar shows size and layer count from the registry manifest", async ({
+  page,
+}) => {
+  await startRecreate(page);
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({
+      active: true,
+      tick: 14,
+      layers: "sbx",
+      plan: true,
+      hold: true,
+    })
+  );
+  const meta = page.locator('[data-testid="agg-meta-2"]');
+  await expect(meta).toBeVisible({ timeout: 5000 });
+  // `170.3 MB / 730.0 MB · 42/44 layers`, the shape sbx paints on a terminal
+  await expect(meta).toContainText(/MB \/ .*MB/);
+  await expect(meta).toContainText("8/44 layers");
+  const pct = Number(await page.locator('[data-testid="agg-bar-2"]').getAttribute("data-pct"));
+  expect(pct).toBeGreaterThan(0);
+  expect(pct).toBeLessThan(100);
+  // where the total came from is on screen, not hidden in a tooltip
+  await expect(page.locator('[data-testid="agg-src-2"]')).toHaveText("manifest");
+  await expect(page.locator('[data-testid="agg-unknown-2"]')).toHaveCount(0);
+  // the manifest prices the rows that printed no size of their own
+  await expect(page.locator('[data-testid="layer-meta-2-0"]')).toContainText(/\d.* \/ .*/);
+  // the detail list is folded away: one bar is what you read (the <details>
+  // itself is on screen — its ROWS are what the fold hides)
+  await expect(page.locator('[data-testid="step-layers-2"]')).toBeVisible();
+  await expect(page.locator('[data-testid="layer-row-2-0"]')).not.toBeVisible();
+  await page.locator('[data-testid="step-layers-2"]').click();
+  await expect(page.locator('[data-testid="layer-row-2-0"]')).toBeVisible();
 });

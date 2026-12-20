@@ -113,6 +113,13 @@
         return l.phase;
     }
   }
+  /** Bar width for the aggregate bar: -1 draws the indeterminate stripe. */
+  function aggPct(p: NonNullable<RecreateState["steps"][number]["progress"]>): number {
+    if (p.pct >= 0 && p.bytesTotal > 0) return p.pct;
+    // A step that finished is finished, priced or not — 100 % is a fact.
+    return -1;
+  }
+
   /** Bar width for a row: a real percentage only where the totals are real. */
   function barPct(l: LayerProgress): number {
     if (l.known) return l.pct;
@@ -234,8 +241,71 @@
             <div class="tl-detail" data-testid="step-detail-{i}">{s.detail}</div>
           {/if}
 
+          {#if s.progress}
+            <!-- THE progress UI: one bar for the whole pull, size and layer
+                 count beside it, exactly the shape `sbx` paints on a
+                 terminal. The denominator comes from the registry manifest
+                 (source="manifest") because streamed sbx output never prints
+                 one; with no denominator the bar stays a stripe and prints
+                 no number. -->
+            {@const p = s.progress}
+            {@const w = aggPct(p)}
+            <div class="tl-agg" data-testid="step-agg-{i}">
+              <span class="agg-bar {w < 0 ? "indet" : ""}">
+                <span
+                  class="agg-fill"
+                  style="width: {w < 0 ? 100 : w}%"
+                  data-testid="agg-bar-{i}"
+                  data-pct={w}
+                ></span>
+              </span>
+              <span class="agg-meta" data-testid="agg-meta-{i}">
+                {#if p.bytesTotal > 0}
+                  {fmtBytes(p.bytesDone)} / {fmtBytes(p.bytesTotal)}
+                {:else}
+                  {p.bytesDone > 0 ? fmtBytes(p.bytesDone) + " so far" : "starting"}
+                {/if}
+                {#if p.layersTotal > 0}
+                  · {p.layersDone}/{p.layersTotal} layers
+                {:else if p.layersDone > 0}
+                  · {p.layersDone} layer{p.layersDone === 1 ? "" : "s"}
+                {/if}
+                {#if p.bytesTotal > 0 && p.rateBps > 0}
+                  · {fmtBytes(p.rateBps)}/s
+                {/if}
+                {#if p.bytesTotal > 0 && p.etaS > 0} · eta {p.etaS}s{/if}
+              </span>
+              {#if p.source === "manifest"}
+                <span
+                  class="tl-muted agg-src"
+                  title="byte totals and layer count read from the registry manifest"
+                  data-testid="agg-src-{i}"
+                  >manifest</span
+                >
+              {/if}
+            </div>
+            {#if p.bytesTotal === 0}
+              <div class="tl-muted tl-nobar" data-testid="agg-unknown-{i}">
+                total size unknown — no percentage is shown
+              </div>
+            {/if}
+            {#if p.unresolved > 0}
+              <div class="tl-muted" data-testid="agg-unresolved-{i}">
+                {p.unresolved} layer{p.unresolved === 1 ? "" : "s"} finished without a
+                manifest entry
+              </div>
+            {/if}
+          {/if}
+
           {#if s.layers.length > 0}
-            <div class="tl-layers" data-testid="step-layers-{i}">
+            <!-- Per-layer rows are diagnostics now, not the progress UI: the
+                 aggregate bar above is what you read. Folded so 44 rows never
+                 push the log out of a short window. -->
+            <details class="tl-fold" data-testid="step-layers-fold-{i}">
+              <summary class="tl-muted" data-testid="step-layers-{i}">
+                {s.layers.length} layer row{s.layers.length === 1 ? "" : "s"} (detail)
+              </summary>
+              <div class="tl-layers">
               {#each s.layers as l, li (l.id + li)}
                 {@const w = barPct(l)}
                 <div class="tl-layer" data-testid="layer-row-{i}-{li}">
@@ -260,7 +330,8 @@
                   </span>
                 </div>
               {/each}
-            </div>
+              </div>
+            </details>
             {#if !s.layersKnown}
               <div class="tl-muted tl-nobar" data-testid="layers-unknown-{i}">
                 total size unknown — no percentage is shown
