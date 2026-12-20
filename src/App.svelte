@@ -16,12 +16,15 @@
     getAutostart,
     getConfigCorrupt,
     getRecreateState,
+    getRecreateDiagnostics,
+    copyRecreateDiagnostics,
     getSandbox,
     getServices,
     getSessions,
     getSessyncStatus,
     pushTokens,
     recreateSandbox,
+    cancelRecreate,
     sessyncCancel,
     sessyncNow,
     setAutostart,
@@ -61,8 +64,20 @@
     poll_error: "",
     sessions: [],
   });
-  let recreate = $state<RecreateState>({ active: false, steps: [], error: null });
+  let recreate = $state<RecreateState>({
+    active: false,
+    steps: [],
+    error: null,
+    cancelled: false,
+    last: null,
+  });
   let recreateRunning = $state(false);
+  let stoppingRecreate = $state(false);
+  let copyingDiag = $state(false);
+  // Fallback panel when the clipboard itself fails: read-only textarea the
+  // user can select from (never a silent dead button).
+  let diagVisible = $state(false);
+  let diagText = $state("");
   let maximized = $state(false);
 
   // Session Sync card (Sandbox tab) — polled on the same 2 s beat.
@@ -314,8 +329,9 @@
     };
   });
 
-  // While a recreate is running, poll its step ticker at 800 ms; on
-  // completion, immediately re-read the (new) sandbox + services.
+  // While a recreate is running, poll its timeline at 400 ms — streamed
+  // layer progress is only useful if the poll is faster than the frames
+  // arrive. On completion, immediately re-read the (new) sandbox + services.
   $effect(() => {
     if (!recreateRunning) return;
     let dead = false;
@@ -328,7 +344,14 @@
         if (!st.active) {
           recreateRunning = false;
           clearInterval(timer);
-          flash("Recreate complete.", false);
+          flash(
+            st.cancelled
+              ? "Recreate stopped."
+              : st.error
+                ? "Recreate failed."
+                : "Recreate complete.",
+            !!st.error
+          );
           try {
             sandbox = await getSandbox();
           } catch {
@@ -345,7 +368,7 @@
       }
     };
     poll();
-    timer = setInterval(poll, 800);
+    timer = setInterval(poll, 400);
     return () => {
       dead = true;
       clearInterval(timer);
@@ -382,12 +405,36 @@
     flash(text, isError);
   }
 
-  // Esc cancels an in-flight sync (mockup: “Esc also cancels”).
+  // One window-wide key handler:
+  //   Esc  → cancels an in-flight session sync (mockup: “Esc also cancels”)
+  //   A    → copies the recreate diagnostics to the clipboard. Ignored while
+  //          typing, while a dialog is open, or with any modifier held.
   function onWindowKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape" && diagVisible) {
+      // the diagnostics fallback panel owns Esc while it is open
+      e.preventDefault();
+      diagVisible = false;
+      return;
+    }
     if (e.key === "Escape" && sessyncSyncing) {
       e.preventDefault();
       onSessyncCancel();
+      return;
     }
+    if (e.key !== "a" && e.key !== "A") return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if (recreateConfirmVisible || legacyConfirmVisible || diagVisible) return;
+    const t = e.target as HTMLElement | null;
+    if (
+      t &&
+      (t.tagName === "INPUT" ||
+        t.tagName === "TEXTAREA" ||
+        t.tagName === "SELECT" ||
+        t.isContentEditable)
+    )
+      return;
+    e.preventDefault();
+    void onCopyDiagnostics();
   }
 
   // ── Actions ────────────────────────────────────────────────
@@ -443,18 +490,61 @@
     recreateConfirmVisible = false;
     try {
       await recreateSandbox();
-      // Prime the ticker immediately (real steps arrive on the 800 ms poll).
+      // Prime the timeline immediately (real frames arrive on the 400 ms poll).
       recreate = {
         active: true,
         steps: RECREATE_STEP_LABELS.map((label, i) => ({
           label,
           status: i === 0 ? ("active" as const) : ("pending" as const),
+          ms: 0,
+          detail: "",
+          log: [],
+          layers: [],
+          layersKnown: false,
         })),
         error: null,
+        cancelled: false,
+        last: recreate.last,
       };
       recreateRunning = true;
     } catch (e) {
       flash(`Recreate failed: ${errText(e)}`, true);
+    }
+  }
+
+  /** Stop was double-confirmed inside the timeline component. */
+  async function onStopRecreate() {
+    stoppingRecreate = true;
+    try {
+      await cancelRecreate();
+      flash("Stopping recreate\u2026", false);
+    } catch (e) {
+      flash(`Could not stop: ${errText(e)}`, true);
+    } finally {
+      stoppingRecreate = false;
+    }
+  }
+
+  /** Copy diagnostics: clipboard first, textarea panel when that fails. */
+  async function onCopyDiagnostics(): Promise<string> {
+    copyingDiag = true;
+    try {
+      const text = await copyRecreateDiagnostics();
+      diagText = text;
+      flash("Diagnostics copied to clipboard.", false);
+      return text;
+    } catch (e) {
+      try {
+        diagText = await getRecreateDiagnostics();
+      } catch (e2) {
+        flash(`Diagnostics failed: ${errText(e2)}`, true);
+        return "";
+      }
+      diagVisible = true;
+      flash(`Clipboard failed: ${errText(e)} \u2014 select the text below.`, true);
+      return diagText;
+    } finally {
+      copyingDiag = false;
     }
   }
 
@@ -579,6 +669,10 @@
                 onRefresh={onRefreshSandbox}
                 onPushTokens={onPushTokens}
                 onRecreate={openRecreateConfirm}
+                onStopRecreate={onStopRecreate}
+                onCopyDiagnostics={onCopyDiagnostics}
+                busyStop={stoppingRecreate}
+                busyCopy={copyingDiag}
               />
               {#if sessync}
                 <SessionSyncCard
@@ -657,6 +751,34 @@
   onCancel={() => (legacyConfirmVisible = false)}
 />
 
+{#if diagVisible}
+  <!-- Clipboard fallback: read-only text the user can select by hand. The scrim
+       is decorative (aria-hidden, no handler) and the panel is the dialog, so
+       the a11y checker sees a real dialog with a tabindex instead of a bare
+       click-bearing div; Esc and the Close button are the two exits. -->
+  <div class="diag-overlay" data-testid="diag-overlay">
+    <div
+      class="diag-panel"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Recreate diagnostics"
+      tabindex="-1"
+    >
+      <div class="diag-title">Recreate diagnostics (clipboard unavailable)</div>
+      <textarea
+        class="diag-text"
+        readonly
+        spellcheck="false"
+        data-testid="diag-text">{diagText}</textarea>
+      <div class="diag-actions">
+        <button class="btn" data-testid="diag-close" onclick={() => (diagVisible = false)}>
+          Close
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
   /* Layout classes owned by App (theme.css carries the Aqua skin). */
   .service-wrap {
@@ -672,5 +794,43 @@
     padding-top: 12px;
     font-size: 10px;
     color: var(--muted);
+  }
+
+  .diag-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.35);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 40;
+  }
+  .diag-panel {
+    width: min(680px, 90vw);
+    max-height: 80vh;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px;
+    background: var(--panel, #fff);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  }
+  .diag-title {
+    font-size: 12px;
+    font-weight: bold;
+  }
+  .diag-text {
+    flex: 1 1 auto;
+    min-height: 300px;
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    white-space: pre;
+    resize: none;
+  }
+  .diag-actions {
+    display: flex;
+    justify-content: flex-end;
   }
 </style>

@@ -11,7 +11,7 @@ bridge, notify server) and adds sandbox lifecycle control.
 | **Pageant SSH Agent** | Launches Pageant with every top-level `~/.ssh/*.ppk`, publishes `SSH_AUTH_SOCK` (user scope) pointing at Pageant's named pipe. |
 | **Agent TCP Bridge** | `tcp://0.0.0.0:60022` — token-authenticated bridge that forwards OpenSSH agent frames to Pageant via the documented `WM_COPYDATA` protocol, so sandboxes can sign SSH ops without key files. Token: `~/.ssh/agent-bridge-token`, re-read per connection. |
 | **Notify Hub** | `http://0.0.0.0:60000/notify` — drop-in replacement for the legacy node `server.js` (same wire contract); renders Windows toasts (reminder scenario). |
-| **Sandbox** | Live `sbx inspect` state, one-click **Recreate** (`rm --force` → latest zot kit → `sbx run -d` → wait ready → push tokens). Detached runs are permanent — no keep-alive needed. |
+| **Sandbox** | Live `sbx inspect` state, one-click **Recreate** (`rm --force` → latest zot kit → `sbx run -d` → wait ready → push tokens) shown as a live **vertical timeline** with per-layer pull progress, a double-confirmed **Stop**, and **Copy diagnostics** (shortcut <kbd>A</kbd>). Detached runs are permanent — no keep-alive needed. |
 | **Sessions** | 3 s poll of `pi-dtach -l` inside the sandbox; Attach opens a real terminal (`wt.exe`, falls back to `cmd /k`). |
 | **Tokens** | `agent-bridge-token` + `pi-hub-token` pushed into the sandbox over `sbx exec` **stdin only** (never argv, never logged), installed `0600`. |
 
@@ -26,7 +26,8 @@ registry entry, and the Recreate dialog copy:
   "sandbox_name": "pi-ai",
   "mount_paths": ["C:\\Users\\ele\\Tea"],
   "zot_repo": "zot.byte.art/blackbox/pi-kit",
-  "kit_fallback_tag": ""
+  "kit_fallback_tag": "",
+  "recreate": { "run_timeout_secs": 0, "last": null }
 }
 ```
 
@@ -34,6 +35,39 @@ registry entry, and the Recreate dialog copy:
 bind mounts (first = workspace; extras may carry sbx's `:ro` suffix). The
 legacy singular key `"mount_path": "C:\\..."` is still read and migrates
 to the plural key on first save.
+
+### Recreate: what the timeline shows
+
+Recreate streams `sbx` output live (400 ms poll), one node per step:
+
+| step | what you see |
+| --- | --- |
+| `rm` | the child's own words (a missing sandbox is not an error) |
+| `resolve latest kit` | the tag picked from `zot_repo` (zot down → `kit_fallback_tag`) |
+| `run -d` | per-layer rows (`id · 12.3 MB/45.6 MB · 12.4 MB/s · eta 30 s`) **when the runtime prints them**, plus the raw output tail |
+| `wait ready` | how long the VM/agent took to report `running` |
+| `push tokens` | token push result |
+
+Honesty rule: if the stream never declares layer totals — which is what
+`sbx` v0.46 does, because the pull happens in `sandboxd` and the CLI only
+prints `── SECTION` / `→ verb` / `✓ done` lines — the bar is striped and
+indeterminate and **no percentage is shown anywhere**.
+
+- **No wall-clock timeout.** A cold pull of a big kit legitimately takes tens
+  of minutes; a timer that turns that into a failed recreate is worse than no
+  timer. The only interrupt is **Stop** (it needs a second click within 5 s,
+  and kills only the `sbx` child the flow started, by its own pid). Set
+  `recreate.run_timeout_secs` > 0 in `config.json` if you want an automated
+  cap back.
+- **Copy diagnostics** (button, or press <kbd>A</kbd>) puts a sanitized plain-text
+  report on the clipboard: kit ref, `sbx` version, workspace path, per-step
+  outcome/duration/log tail — no hostname, and any token/`Bearer`/long-hex
+  run is redacted. If the clipboard write itself fails, the text opens in a
+  selectable read-only panel instead of being lost.
+- **The last outcome is persisted** in `config.json` (`recreate.last`: ok /
+  error / cancelled, the step it stopped at, kit `from → to`, duration), so the
+  card can still answer "when did you last rebuild this, and did it work"
+  after a restart.
 
 The autostart switch is **not** stored there — it is read live from
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`PiSupervisor` value).

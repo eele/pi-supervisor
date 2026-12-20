@@ -1,0 +1,17 @@
+── RESOLVE SETUP
+  resolving configuration…
+    sandbox    pi-su-probe
+    agent      pi-agent
+    kit        zot.byte.art/blackbox/pi-kit:20261213.193449.220
+    image      zot.byte.art/blackbox/pi-agent:20261213.193449.220
+    workspace  C:\Users\ele\AppData\Local\Temp\pi-su-probe-ws
+    cpu        8
+    memory     12.0 GiB
+  ✓ configuration resolved
+
+── PREPARE IMAGE
+  → pull zot.byte.art/blackbox/pi-agent:20261213.193449.220
+WARN: image pull failed on the network; retrying
+WARN: image pull failed on the network; retrying
+error: failed to create sandbox: request failed: 503 Service Unavailable: pull failed for image "zot.byte.art/blackbox/pi-agent:20261213.193449.220"
+EXIT=1

@@ -819,29 +819,199 @@ body {
   color: var(--error);
 }
 
-/* ─── Recreate step ticker (mockup: #F6F6F6 pill, rx5, #C9C9C9) ── */
-.step-ticker {
-  margin-top: 16px;
-  background: #f6f6f6;
+/* ─── Recreate timeline (vertical; replaces the old step ticker) ──
+   Rules of the house: the pane never pushes the card open — the log area
+   scrolls instead. Percentages are only ever drawn when the backend says
+   the totals are real (`layersKnown`); otherwise the bar is striped and
+   indeterminate and no number is shown. */
+.recreate-timeline {
+  margin-top: 14px;
   border: 1px solid var(--border-light);
   border-radius: var(--radius-control);
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
-  padding: 5px 14px;
+  background: #fbfbfb;
+  padding: 8px 12px 10px;
+}
+
+.recreate-timeline .tl-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.recreate-timeline .tl-title {
   font-size: 11px;
+  font-weight: bold;
+}
+.recreate-timeline .tl-muted {
+  color: var(--muted);
+  font-weight: normal;
+}
+.recreate-timeline .spacer { flex: 1 1 auto; }
+
+.btn-mini {
+  font-size: 11px;
+  padding: 2px 9px;
+  height: 20px;
+}
+.btn-danger {
+  color: #fff;
+  background: linear-gradient(180deg, #e46a5a 0%, #c8392a 100%);
+  border-color: #a32f22;
+}
+
+.recreate-timeline .tl-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.recreate-timeline .tl-node {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+.recreate-timeline .tl-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 12px;
+  flex-shrink: 0;
+  padding-top: 5px;
+}
+.recreate-timeline .tl-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: #fff;
+  flex-shrink: 0;
+}
+.recreate-timeline .tl-line {
+  flex: 1 1 auto;
+  width: 1px;
+  background: var(--border-light);
+  margin: 2px 0;
+}
+.recreate-timeline .st-done .tl-dot { background: var(--success); border-color: var(--success); }
+.recreate-timeline .st-active .tl-dot { background: var(--text-primary); border-color: var(--text-primary); }
+.recreate-timeline .st-error .tl-dot { background: var(--error); border-color: var(--error); }
+.recreate-timeline .st-skipped .tl-dot { background: var(--muted); border-color: var(--muted); }
+
+.recreate-timeline .tl-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-bottom: 8px;
+}
+.recreate-timeline .tl-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+}
+.recreate-timeline .tl-label { font-weight: bold; }
+.recreate-timeline .st-pending .tl-label,
+.recreate-timeline .st-skipped .tl-label { color: var(--muted); font-weight: normal; }
+.recreate-timeline .st-error .tl-label { color: var(--error); }
+
+.recreate-timeline .tl-badge {
+  font-size: 10px;
+  padding: 0 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border-light);
+  color: var(--muted);
+}
+.recreate-timeline .tl-badge.done { color: var(--success); }
+.recreate-timeline .tl-badge.error { color: var(--error); }
+.recreate-timeline .tl-badge.running {
   color: var(--text-primary);
+  border-color: var(--border);
+  background: #eee;
+}
+
+.recreate-timeline .tl-detail {
+  font-size: 11px;
+  color: var(--text-secondary, var(--text-primary));
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+/* per-layer pull progress */
+.recreate-timeline .tl-layers {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.recreate-timeline .tl-layer {
+  display: grid;
+  grid-template-columns: 92px 1fr minmax(0, auto);
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+}
+.recreate-timeline .layer-id {
+  font-family: var(--font-mono, monospace);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recreate-timeline .layer-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: #e6e6e6;
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+.recreate-timeline .layer-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(180deg, #6fb6f0 0%, #3d8ed8 100%);
+  transition: width 300ms ease;
+}
+/* totals unknown → moving stripe, never a number */
+.recreate-timeline .layer-bar.indet .layer-fill {
+  width: 100% !important;
+  background-image: linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.45) 25%, transparent 25%,
+    transparent 50%, rgba(255, 255, 255, 0.45) 50%,
+    rgba(255, 255, 255, 0.45) 75%, transparent 75%
+  );
+  background-size: 12px 12px;
+  animation: tl-stripe 0.8s linear infinite;
+}
+@keyframes tl-stripe {
+  from { background-position: 0 0; }
+  to { background-position: 12px 0; }
+}
+.recreate-timeline .layer-meta {
+  color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.recreate-timeline .tl-nobar { margin-top: 2px; font-size: 10px; }
 
-.step-ticker .mark-done { color: var(--success); }
-.step-ticker .mark-active { color: var(--text-primary); font-weight: bold; }
-.step-ticker .step-active { color: var(--text-primary); font-weight: bold; }
-.step-ticker .mark-pending { color: var(--muted); }
-.step-ticker .step-pending { color: var(--text-primary); }
-.step-ticker .mark-error { color: var(--error); }
-.step-ticker .step-error { color: var(--error); }
-.step-ticker .sep { color: var(--muted); margin: 0 6px; }
+/* raw output tail: fixed height, own scrollbar */
+.recreate-timeline .tl-log {
+  margin-top: 5px;
+  max-height: 120px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: #f2f2f2;
+  border: 1px solid var(--border-light);
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.recreate-timeline .tl-log.live {
+  border-color: var(--border);
+}
+.recreate-timeline .log-line { min-height: 13px; }
 
 /* ─── Aqua slider switch (Startup row, mockup: 52×22 rx11) ──── */
 .toggle-switch {

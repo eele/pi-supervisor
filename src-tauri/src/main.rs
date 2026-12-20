@@ -3,6 +3,7 @@
 
 mod commands;
 mod config;
+mod pulllog;
 mod psaudit;
 mod sandbox;
 mod services;
@@ -218,6 +219,9 @@ fn main() {
             commands::get_sandbox,
             commands::recreate_sandbox,
             commands::get_recreate_state,
+            commands::cancel_recreate,
+            commands::get_recreate_diagnostics,
+            commands::copy_recreate_diagnostics,
             commands::push_tokens,
             commands::get_sessions,
             commands::attach_session,

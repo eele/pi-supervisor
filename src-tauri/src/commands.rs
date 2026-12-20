@@ -6,14 +6,26 @@ use std::sync::Arc;
 use crate::sandbox::{self, SandboxInfo};
 use crate::sessions::{self, SessionsSnapshot};
 use crate::state::{AppState, RecreateState, ServiceInfo};
-use crate::{config, supervisor};
+use crate::{config, supervisor, util};
 
 fn snapshot_recreate(st: &AppState) -> RecreateState {
     let r = st.recreate.lock().unwrap();
+    // Lock order recreate → cfg, the same order sandbox.rs uses.
+    let last = st.cfg.lock().unwrap().recreate.last.clone();
     RecreateState {
         active: r.active,
         steps: r.steps.clone(),
         error: r.error.clone(),
+        cancelled: r.cancelled,
+        last,
+    }
+}
+
+/// `sbx version` for the diagnostics block; never fails the report.
+fn sbx_version_line() -> String {
+    match util::sbx(&["version"], 8_000) {
+        Ok(v) => v.lines().next().unwrap_or("").trim().to_string(),
+        Err(e) => format!("unavailable ({})", e.lines().next().unwrap_or("").trim()),
     }
 }
 
@@ -74,6 +86,51 @@ pub fn recreate_sandbox(st: tauri::State<'_, Arc<AppState>>) -> Result<(), Strin
 #[tauri::command]
 pub fn get_recreate_state(st: tauri::State<'_, Arc<AppState>>) -> RecreateState {
     snapshot_recreate(&st)
+}
+
+/// Stop button. Sets the cancel flag; the recreate worker notices between
+/// steps and around every streamed child, and kills THAT child by its own
+/// pid (never by image name). No process is touched when nothing runs.
+#[tauri::command]
+pub fn cancel_recreate(st: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+    if !st.recreate_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("no recreate is running".into());
+    }
+    st.recreate_cancel.set(true);
+    Ok(())
+}
+
+/// Plain-text report of the recreate that is running (or the last one that
+/// finished), sanitized — see `sandbox::build_diagnostics`.
+#[tauri::command]
+pub async fn get_recreate_diagnostics(
+    st: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    // `sbx version` is a ~0.3 s child: keep it off the UI thread without
+    // adding an async runtime dependency (the crate has none today).
+    let version = std::thread::spawn(sbx_version_line)
+        .join()
+        .unwrap_or_else(|_| "unknown".into());
+    Ok(sandbox::build_diagnostics(&st, &version))
+}
+
+/// Same text, also on the clipboard. Returns the text so the UI can show it
+/// in a fallback textarea when the clipboard write fails.
+#[tauri::command]
+pub async fn copy_recreate_diagnostics(
+    st: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let text = get_recreate_diagnostics(st).await?;
+    // Zero-dependency clipboard: the Windows built-in cmdlet, text on stdin
+    // (no argv quoting, nothing secret in the process list).
+    util::run_cmd(
+        "powershell",
+        &["-NoProfile".into(), "-Command".into(), "Set-Clipboard".into()],
+        Some(text.as_bytes()),
+        8_000,
+    )
+    .map_err(|e| format!("clipboard unavailable: {e} — text returned instead"))?;
+    Ok(text)
 }
 
 #[tauri::command]

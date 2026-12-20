@@ -1,0 +1,17 @@
+REFERENCE SHAPE — not captured from this host.
+sbx v0.46.0 hands the pull to sandboxd and prints section lines only (see
+sbx_run_pull_fail.txt for the real capture), and every uncached pull on this
+machine currently fails (docker.io unreachable, zot pull through the VM proxy
+returns 503). These are the per-layer rows a container runtime prints, used to
+pin the parser's contract:
+a1b2c3d4e5f6: Pulling fs layer
+7f0e91aa22b3: Pulling fs layer
+a1b2c3d4e5f6: Downloading  4.0MB/16.2MB
+a1b2c3d4e5f6: Verifying Checksum
+a1b2c3d4e5f6: Download complete
+a1b2c3d4e5f6: Pull complete
+7f0e91aa22b3: Downloading [==>                 ]  12.3MB/45.6MB
+7f0e91aa22b3: Downloading [=========>          ]  34.0MB/45.6MB
+7f0e91aa22b3: Pull complete
+Digest: sha256:acae77c6e1daee61a8e5024bf5565e9acd2979570be131d75d65b66a6aa607ad
+Status: Downloaded newer image

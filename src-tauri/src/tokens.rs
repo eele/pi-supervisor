@@ -46,16 +46,33 @@ pub fn valid_token(line: &str) -> bool {
 /// Push all tokens; failures are collected (one missing token must not
 /// hide the other's result), mirroring the cmd script's FAIL accumulation.
 pub fn push_all(sandbox: &str) -> Result<String, String> {
+    push_all_gated(sandbox, None)
+}
+
+/// `cancel` is the recreate Stop flag: checked before every single push, so
+/// a rebuild the user stopped does not keep writing credentials into a
+/// sandbox that is about to be thrown away again.
+pub fn push_all_gated(
+    sandbox: &str,
+    cancel: Option<&crate::util::Flag>,
+) -> Result<String, String> {
+    let stopped = || cancel.map(|f| f.get()).unwrap_or(false);
     let home = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE is not set".to_string())?;
     let mut errors: Vec<String> = Vec::new();
     let mut ok_count = 0;
 
     for spec in SPECS {
+        if stopped() {
+            return Err("cancelled by user".into());
+        }
         let host_path = format!("{home}\\{}", spec.host_rel);
         match push_one(sandbox, &host_path, spec.dest, spec.hint) {
             Ok(()) => ok_count += 1,
             Err(e) => errors.push(e),
         }
+    }
+    if stopped() {
+        return Err("cancelled by user".into());
     }
     match push_host_ps_key(sandbox) {
         Ok(()) => ok_count += 1,

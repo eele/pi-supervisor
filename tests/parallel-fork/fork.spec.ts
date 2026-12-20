@@ -143,6 +143,19 @@ test("fork gates: Push Tokens and Pageant refuse instead of touching the live ho
   await expect(status()).toContainText("pageant is host-global", { timeout: 10_000 });
 });
 
+test("fork gates: Recreate (and therefore Stop) cannot reach the live sandbox", async () => {
+  await page.locator('[data-testid="tab-sandbox"]').click();
+  const btn = page.locator('[data-testid="btn-recreate"]');
+  await expect(btn).toBeVisible({ timeout: 10_000 });
+  await btn.click();
+  await page.locator('[data-testid="btn-confirm-yes"]').click();
+  // `cancel_recreate` is gated for the same reason as `recreate_sandbox`: in
+  // a fork no recreate may exist, so a Stop must never reach a real `sbx`
+  // child either.
+  await expect(status()).toContainText("[fork] gated", { timeout: 10_000 });
+  await expect(page.locator('[data-testid="step-ticker"]')).toHaveCount(0);
+});
+
 test("auth on the fork port: no token 401, wrong token 401, real token 200", async () => {
   const init = {
     jsonrpc: "2.0",

@@ -208,6 +208,16 @@ positive control against the fork DB.
   `registry_read_matches_user_env` exists because reading HKCU with
   `[Environment]::GetEnvironmentVariable` returns the *process* value and gave a
   false "no key" diagnosis.
+- The recreate chain has **no wall-clock timeout by design** (`sbx rm`,
+  `sbx run -d`, wait-ready, token push are unbounded and cancellable); the
+  Stop button + `util::kill_tree(<that child's pid>)` is the only escape
+  hatch. Never reintroduce a "safety" timer or a `taskkill /IM sbx.exe` — the
+  live daemon and the agent's own sessions are `sbx` processes too.
+  `sbx` is a Go binary: its stdout is unbuffered, so piping it really does
+  stream line by line (verified on this host). v0.46 prints `── SECTION` /
+  `→ verb` / `✓ done` / `WARN:` / `error:` and NO per-layer pull rows (the
+  pull runs in sandboxd) — see `src-tauri/fixtures/`. A percentage may only
+  be drawn when `pulllog::PullLog::known` is true.
 - Sandbox state must always come from `sbx list` / `sbx inspect`, never from
   `docker ps --filter name=pi-` — the sandbox-chip assertion in `fork.spec.ts`
   is there to keep that from regressing.

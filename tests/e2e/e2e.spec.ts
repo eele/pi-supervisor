@@ -21,9 +21,11 @@ test("renders title bar, four tabs, startup row and statusbar", async ({ page })
   await expect(page.locator('[data-testid="startup-toggle"]')).toBeVisible();
   await expect(page.locator('[data-testid="status"]')).toBeVisible();
 
-  // Statusbar composition converges after the first polls.
+  // Statusbar composition converges after the first polls. The statusbar also
+  // carries a `sync ok (…)` segment once sessync.last is seeded, so this only
+  // asserts the stable prefix rather than the whole line.
   await expect(page.locator('[data-testid="status"]')).toContainText(
-    "All services healthy · pi-ai detached · 3 live sessions · refresh 3 s",
+    "All services healthy · pi-ai detached · 3 live sessions",
     { timeout: 8000 }
   );
 });
@@ -66,9 +68,10 @@ test("Services tab: four rows with Stop buttons; Stop on notify flips it to Star
   await notify.locator("button").click();
   await expect(notify.locator("button")).toHaveText("Start", { timeout: 8000 });
 
-  // Statusbar reflects the stopped service.
+  // Statusbar reflects the stopped service. Five services are mocked since the
+  // Session Hub row joined the list (pageant/bridge/notify/hostps/sessync).
   await expect(page.locator('[data-testid="status"]')).toContainText(
-    "3 of 4 services running",
+    "4 of 5 services running",
     { timeout: 8000 }
   );
 });
@@ -326,4 +329,123 @@ test("20 session rows make the list scrollable (overlay scrollbar-able)", async 
       { timeout: 10000 }
     )
     .toBe(true);
+});
+
+// ── Recreate timeline: layers, Stop, diagnostics ───────────────────
+// The mock advances one timeline frame per 400 ms poll; tests jump it
+// forward with __mock.setRecreate instead of waiting in real time.
+
+async function startRecreate(page: import("@playwright/test").Page) {
+  await page.click('[data-testid="tab-sandbox"]');
+  const btn = page.locator('[data-testid="btn-recreate"]');
+  await expect(btn).toBeVisible({ timeout: 8000 });
+  await btn.click();
+  await page.locator('[data-testid="btn-confirm-yes"]').click();
+  await expect(page.locator('[data-testid="step-ticker"]')).toBeVisible({
+    timeout: 5000,
+  });
+}
+
+test("timeline draws per-layer rows with real percentages", async ({ page }) => {
+  await startRecreate(page);
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({ active: true, tick: 14, layers: "docker" })
+  );
+  const layers = page.locator('[data-testid="step-layers-2"]');
+  await expect(layers).toBeVisible({ timeout: 5000 });
+  await expect(page.locator('[data-testid^="layer-row-2-"]')).toHaveCount(4);
+  // known totals → the bar carries a real percentage, never -1
+  const pct = await page
+    .locator('[data-testid="layer-bar-2-0"]')
+    .getAttribute("data-pct");
+  expect(Number(pct)).toBeGreaterThanOrEqual(0);
+  await expect(page.locator('[data-testid="layers-unknown-2"]')).toHaveCount(0);
+});
+
+test("unknown totals fall back to an indeterminate bar, not a fake percent", async ({
+  page,
+}) => {
+  await startRecreate(page);
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({ active: true, tick: 14, layers: "none" })
+  );
+  // No layer table at all when the stream never declared layer rows.
+  await expect(page.locator('[data-testid="step-layers-2"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="step-log-2"]')).toBeVisible({
+    timeout: 5000,
+  });
+});
+
+test("Stop needs a second click, then the card records a cancelled run", async ({
+  page,
+}) => {
+  await startRecreate(page);
+  const stop = page.locator('[data-testid="recreate-stop"]');
+  await expect(stop).toBeVisible({ timeout: 5000 });
+  await stop.click();
+  // armed state: one confirm button, the plain Stop is gone
+  await expect(page.locator('[data-testid="recreate-stop-confirm"]')).toBeVisible();
+  await expect(stop).toHaveCount(0);
+  await page.locator('[data-testid="recreate-stop-confirm"]').click();
+
+  await expect(page.locator('[data-testid="step-ticker"]')).toContainText(
+    "recreate stopped",
+    { timeout: 5000 }
+  );
+  await expect(page.locator('[data-testid="last-recreate"]')).toContainText(
+    "cancelled",
+    { timeout: 5000 }
+  );
+});
+
+test("Copy diagnostics reaches the statusbar, and A is the same action", async ({
+  page,
+}) => {
+  await startRecreate(page);
+  await page.locator('[data-testid="recreate-copy"]').click();
+  await expect(page.locator('[data-testid="status"]')).toContainText(
+    "Diagnostics copied",
+    { timeout: 5000 }
+  );
+  await page.keyboard.press("a");
+  await expect(page.locator('[data-testid="status"]')).toContainText(
+    "Diagnostics copied"
+  );
+});
+
+test("clipboard failure falls back to a selectable text panel", async ({ page }) => {
+  await startRecreate(page);
+  await page.evaluate(() => ((window as any).__pisuMockClipboardFail = true));
+  await page.locator('[data-testid="recreate-copy"]').click();
+  const overlay = page.locator('[data-testid="diag-overlay"]');
+  await expect(overlay).toBeVisible({ timeout: 5000 });
+  // A <textarea>'s live text lives in its `value`, not its textContent, so the
+  // assertions read the value (toContainText would always see "").
+  const box = page.locator('[data-testid="diag-text"]');
+  await expect(box).toHaveValue(/pi-supervisor recreate diagnostics/);
+  // the fallback text carries the kit + the workspace, never a token
+  await expect(box).toHaveValue(/pi-kit:/);
+  await expect(box).toHaveValue(/workspace/);
+  const text = await box.inputValue();
+  // sanitised: no 32-hex runs, no bearer header, no key material (the step
+  // label "push tokens" is a step NAME, not a secret, so words are fine).
+  expect(text).not.toMatch(/[0-9a-f]{32}/i);
+  expect(text).not.toMatch(/bearer\s/i);
+  expect(text).not.toMatch(/HOST_PS_KEY/);
+  await page.locator('[data-testid="diag-close"]').click();
+  await expect(overlay).toHaveCount(0);
+});
+
+test("a finished run leaves a 'last recreate' row on the card", async ({ page }) => {
+  await startRecreate(page);
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({ active: true, tick: 40, layers: "docker" })
+  );
+  await expect(page.locator('[data-testid="btn-recreate"]')).toBeVisible({
+    timeout: 10000,
+  });
+  await expect(page.locator('[data-testid="last-recreate"]')).toContainText(
+    "last recreate: ok",
+    { timeout: 5000 }
+  );
 });

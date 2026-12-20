@@ -10,6 +10,11 @@ use crate::services::sessync::{EngineMsg, SessyncStatus};
 use crate::sessions::SessionsSnapshot;
 use crate::util::Flag;
 
+/// Cap on per-step raw output kept in shared state (a chatty runtime must
+/// not grow it without bound). 400 lines × 500 chars is what `run_stream`
+/// already caps, so the step keeps the WHOLE tail of a normal run.
+pub const MAX_STEP_LOG: usize = 400;
+
 #[derive(Clone, serde::Serialize)]
 pub struct ServiceInfo {
     pub id: &'static str,
@@ -27,10 +32,43 @@ pub struct ServiceRuntime {
     pub handle: Option<std::thread::JoinHandle<()>>,
 }
 
-#[derive(Clone, serde::Serialize)]
+/// One layer row of a runtime pull, when the stream exposes them.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerProgress {
+    pub id: String,
+    /// waiting | pulling | downloading | verifying | downloaded |
+    /// extracting | done
+    pub phase: String,
+    pub done: u64,
+    /// 0 = the stream never declared a total for this layer.
+    pub total: u64,
+    /// 0-100, always 0 when `total == 0` — the UI must then draw an
+    /// indeterminate bar; inventing a percentage would be a lie.
+    pub pct: u8,
+    pub rate_bps: u64,
+    pub eta_s: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecreateStep {
     pub label: String,
-    pub status: String, // pending | active | done | error
+    pub status: String, // pending | active | done | error | skipped
+    /// wall-clock ms of this step (0 until it finishes)
+    #[serde(default)]
+    pub ms: u64,
+    /// one-line summary: resolved tag, "pull 3/9 · 412 MB/780 MB · 12 MB/s"…
+    #[serde(default)]
+    pub detail: String,
+    /// raw output frames (tail), newest last
+    #[serde(default)]
+    pub log: Vec<String>,
+    #[serde(default)]
+    pub layers: Vec<LayerProgress>,
+    /// true only when EVERY seen layer declares a total → percentages real
+    #[serde(default)]
+    pub layers_known: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -38,6 +76,11 @@ pub struct RecreateState {
     pub active: bool,
     pub steps: Vec<RecreateStep>,
     pub error: Option<String>,
+    /// the run was cut short by the Stop button (not a failure to report)
+    pub cancelled: bool,
+    /// outcome of the most recent recreate, from config.json — survives a
+    /// restart, so the card can still answer "when did you last rebuild".
+    pub last: Option<crate::config::RecreateLast>,
 }
 
 pub struct AppState {
@@ -59,6 +102,13 @@ pub struct AppState {
     pub sessions: Mutex<SessionsSnapshot>,
     pub recreate: Mutex<RecreateState>,
     pub recreate_busy: AtomicBool,
+    /// Stop button: set by `cancel_recreate`, checked by the recreate worker
+    /// before every step and around every streamed child (which is then
+    /// killed by ITS OWN pid — never by image name).
+    pub recreate_cancel: Arc<Flag>,
+    /// Sanitized output of the last recreate (steps + logs), kept for the
+    /// "Copy diagnostics" button after the run has already ended.
+    pub recreate_diag: Mutex<RecreateState>,
 }
 
 impl AppState {
@@ -74,6 +124,7 @@ impl AppState {
             handle: None,
         };
         let kit_repo = cfg.zot_repo.clone();
+        let last_recreate = cfg.recreate.last.clone();
         Arc::new(Self {
             config_corrupt,
             cfg: Mutex::new(cfg),
@@ -116,8 +167,18 @@ impl AppState {
                 active: false,
                 steps: Vec::new(),
                 error: None,
+                cancelled: false,
+                last: last_recreate,
             }),
             recreate_busy: AtomicBool::new(false),
+            recreate_cancel: Arc::new(Flag::new(false)),
+            recreate_diag: Mutex::new(RecreateState {
+                active: false,
+                steps: Vec::new(),
+                error: None,
+                cancelled: false,
+                last: None,
+            }),
         })
     }
 
@@ -137,5 +198,53 @@ impl AppState {
                 s.info.subtitle = sub;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The UI contract: camelCase for the new fields, and an OLD-shaped step
+    /// (label/status only) must still deserialize so a stale cached payload
+    /// or a mock never panics the timeline.
+    #[test]
+    fn recreate_step_wire_shape_is_camel_case_with_defaults() {
+        let s = RecreateStep {
+            label: "run -d".into(),
+            status: "active".into(),
+            ms: 1200,
+            detail: "pull 3/9 layers".into(),
+            log: vec!["── PREPARE IMAGE".into()],
+            layers: vec![LayerProgress {
+                id: "a1b2c3d4e5f6".into(),
+                phase: "downloading".into(),
+                done: 10,
+                total: 40,
+                pct: 25,
+                rate_bps: 5,
+                eta_s: 6,
+            }],
+            layers_known: true,
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"layersKnown\":true"), "{json}");
+        assert!(json.contains("\"rateBps\":5"), "{json}");
+        assert!(json.contains("\"label\":\"run -d\""), "{json}");
+        let back: RecreateStep =
+            serde_json::from_str(r#"{"label":"rm","status":"done"}"#).unwrap();
+        assert_eq!(back.ms, 0);
+        assert!(back.log.is_empty());
+        assert!(!back.layers_known);
+    }
+
+    #[test]
+    fn cancel_flag_is_shared_and_starts_clear() {
+        let st = AppState::new(AppConfig::default(), false);
+        assert!(!st.recreate_cancel.get());
+        assert!(!st.recreate.lock().unwrap().cancelled);
+        let other = st.recreate_cancel.clone();
+        st.recreate_cancel.set(true);
+        assert!(other.get(), "the worker sees what the command set");
     }
 }

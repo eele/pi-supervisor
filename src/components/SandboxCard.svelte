@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { RecreateState, SandboxInfo } from "../types";
-  import StepTicker from "./StepTicker.svelte";
+  import RecreateTimeline from "./RecreateTimeline.svelte";
 
   interface Props {
     sandbox: SandboxInfo;
@@ -12,6 +12,10 @@
     onRefresh: () => void;
     onPushTokens: () => void;
     onRecreate: () => void;
+    onStopRecreate: () => void;
+    onCopyDiagnostics: () => void;
+    busyStop?: boolean;
+    busyCopy?: boolean;
   }
   let {
     sandbox,
@@ -22,7 +26,23 @@
     onRefresh,
     onPushTokens,
     onRecreate,
+    onStopRecreate,
+    onCopyDiagnostics,
+    busyStop = false,
+    busyCopy = false,
   }: Props = $props();
+
+  /** "last rebuild" line — persisted, so it survives a restart. */
+  const lastText = $derived.by(() => {
+    const l = recreate.last;
+    if (!l) return "";
+    const when = new Date(l.at_ms).toLocaleString();
+    const dur = l.ms >= 60_000 ? `${Math.round(l.ms / 6000)} min` : `${(l.ms / 1000).toFixed(0)} s`;
+    const bits = [l.status, when, dur];
+    if (l.status !== "ok" && l.step) bits.push(`at ${l.step}`);
+    if (l.status === "ok" && l.to_kit) bits.push(`→ ${l.to_kit.split(":").pop() ?? l.to_kit}`);
+    return `last recreate: ${bits.join(" · ")}`;
+  });
 
   const chipClass = $derived(
     sandbox.state === "detached"
@@ -61,9 +81,17 @@
     </div>
   {/if}
 
-  {#if recreate.active}
-    <StepTicker steps={recreate.steps} />
-  {:else}
+  {#if recreate.steps.length > 0}
+    <RecreateTimeline
+      rec={recreate}
+      onStop={onStopRecreate}
+      onCopyDiagnostics={onCopyDiagnostics}
+      busyStop={busyStop}
+      busyCopy={busyCopy}
+    />
+  {/if}
+
+  {#if !recreate.active}
     <div class="sandbox-actions" class:dimmed={dimOps} data-testid="sandbox-actions">
       <button class="btn" disabled={busyRefresh || dimOps} onclick={onRefresh} data-testid="btn-refresh">
         Refresh
@@ -81,6 +109,12 @@
   {#if recreate.error}
     <div class="sandbox-error" data-testid="sandbox-error">{recreate.error}</div>
   {/if}
+  {#if lastText && !recreate.active}
+    <div class="sandbox-line last-recreate" data-testid="last-recreate">
+      <span class="k">history</span>
+      <span class="v">{lastText}</span>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -89,6 +123,9 @@
     flex-direction: column;
   }
   .v-note {
+    color: var(--muted);
+  }
+  .last-recreate .v {
     color: var(--muted);
   }
   /* mockup state 2: ops row dimmed while a sync is in flight */

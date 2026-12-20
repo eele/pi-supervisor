@@ -170,6 +170,49 @@ impl Default for SessyncLast {
     }
 }
 
+/// Recreate (sandbox rebuild) knobs + the last result, persisted so a cold
+/// start can still answer "when did you last rebuild, and did it work"
+/// — same role as `sessync.last`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default, rename_all = "snake_case")]
+pub struct RecreateConfig {
+    /// Wall-clock cap of the `sbx run -d` step, in seconds. 0 (default) =
+    /// NO cap: a cold pull of a big kit legitimately takes tens of minutes,
+    /// and an arbitrary timer turning that into a failed recreate is worse
+    /// than no timer. The Stop button is then the only escape hatch. Set > 0
+    /// only if you want an automated timeout back (ops escape hatch).
+    pub run_timeout_secs: u64,
+    pub last: Option<RecreateLast>,
+}
+
+impl Default for RecreateConfig {
+    fn default() -> Self {
+        Self {
+            run_timeout_secs: 0,
+            last: None,
+        }
+    }
+}
+
+/// Outcome of the most recent recreate (`status`: ok | error | cancelled).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default, rename_all = "snake_case")]
+pub struct RecreateLast {
+    pub at_ms: u64,
+    pub status: String,
+    /// step label it stopped on ("" when it finished)
+    pub step: String,
+    pub error: String,
+    /// kit the card showed before the rebuild
+    pub from_kit: String,
+    /// kit it ended up on
+    pub to_kit: String,
+    pub ms: u64,
+    /// "docker" when per-layer rows were seen, "none" for a section-only
+    /// stream (sbx v0.46 hands the pull to sandboxd and prints no layers)
+    pub layers: String,
+}
+
 /// string | [string] — old configs keep working untouched.
 fn de_mount_paths<'de, D>(d: D) -> Result<Vec<String>, D::Error>
 where
@@ -223,6 +266,7 @@ pub struct AppConfig {
     pub kit_fallback_tag: String,
     pub services: ServiceIntent,
     pub sessync: SessionHubConfig,
+    pub recreate: RecreateConfig,
     pub window: Option<WindowState>,
 }
 
@@ -235,6 +279,7 @@ impl Default for AppConfig {
             kit_fallback_tag: String::new(),
             services: ServiceIntent::default(),
             sessync: SessionHubConfig::default(),
+            recreate: RecreateConfig::default(),
             window: None,
         }
     }
@@ -411,6 +456,43 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"mount_paths\""));
         assert!(!json.contains("\"mount_path\""));
+    }
+
+    #[test]
+    fn recreate_defaults_to_no_wall_clock_cap() {
+        // The whole point of the knob: 0 means unlimited, and a config
+        // written BEFORE the key existed must still parse and land on 0.
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.recreate.run_timeout_secs, 0);
+        assert!(cfg.recreate.last.is_none());
+        let old: AppConfig =
+            serde_json::from_str(r#"{"sandbox_name":"pi-ai"}"#).unwrap();
+        assert_eq!(old.recreate.run_timeout_secs, 0);
+        let tuned: AppConfig =
+            serde_json::from_str(r#"{"recreate":{"run_timeout_secs":900}}"#).unwrap();
+        assert_eq!(tuned.recreate.run_timeout_secs, 900);
+        assert!(tuned.recreate.last.is_none());
+    }
+
+    #[test]
+    fn recreate_last_round_trips() {
+        let mut cfg = AppConfig::default();
+        cfg.recreate.last = Some(RecreateLast {
+            at_ms: 1_700_000_000_000,
+            status: "cancelled".into(),
+            step: "run -d".into(),
+            error: String::new(),
+            from_kit: "zot.byte.art/blackbox/pi-kit:1".into(),
+            to_kit: "zot.byte.art/blackbox/pi-kit:2".into(),
+            ms: 421_000,
+            layers: "docker".into(),
+        });
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        let last = back.recreate.last.unwrap();
+        assert_eq!(last.status, "cancelled");
+        assert_eq!(last.step, "run -d");
+        assert_eq!(last.layers, "docker");
     }
 
     #[test]

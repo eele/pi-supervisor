@@ -3,6 +3,8 @@ import type {
   PsOpFull,
   PsOpsPage,
   PsOpRow,
+  LayerProgress,
+  RecreateLast,
   RecreateState,
   SandboxInfo,
   ServiceId,
@@ -23,11 +25,22 @@ function isTauri(): boolean {
 
 // ── Mock state (browser-only) ───────────────────────────────────────
 
+/** Mock's recreate driver: `tick` advances one timeline frame per poll. */
+export interface RecreateMock {
+  active: boolean;
+  tick: number;
+  error: string | null;
+  cancelled: boolean;
+  /** "docker" once the mock stream has emitted per-layer rows */
+  layers: string;
+  last: RecreateLast | null;
+}
+
 interface MockState {
   services: Record<ServiceId, { name: string; subtitle: string; state: string }>;
   sandbox: SandboxInfo;
   sessions: SessionsSnapshot;
-  recreate: { active: boolean; tick: number; error: string | null };
+  recreate: RecreateMock;
   autostart: boolean;
   legacyDisabled: string[];
   psops: PsOpFull[]; // newest first
@@ -124,7 +137,7 @@ const MOCK: MockState = {
       { name: "socket_20261024.221503.102", live: false },
     ],
   },
-  recreate: { active: false, tick: 0, error: null },
+  recreate: { active: false, tick: 0, error: null, cancelled: false, layers: "none", last: null },
   autostart: true,
   legacyDisabled: [],
   psops: mkPsOps(),
@@ -175,6 +188,8 @@ declare global {
       setServiceState(id: ServiceId, state: string): void;
       setPsOps(rows: PsOpFull[]): void;
       setSessync(st: Partial<SessyncStatus>): void;
+      /** Place the recreate mock at an arbitrary point of its timeline. */
+      setRecreate(st: Partial<RecreateMock>): void;
       reset(): void;
     };
   }
@@ -193,6 +208,9 @@ if (typeof window !== "undefined" && !isTauri()) {
       Object.assign(MOCK.sessync, st);
       if (st.mode !== undefined && st.mode !== "pull" && st.mode !== "push")
         MOCK.sessync._tick = -1;
+    },
+    setRecreate: (st) => {
+      Object.assign(MOCK.recreate, st);
     },
     reset: () => void location.reload(),
   };
@@ -231,23 +249,153 @@ export async function getSandbox(): Promise<SandboxInfo> {
 export async function recreateSandbox(): Promise<void> {
   if (isTauri()) return invoke("recreate_sandbox");
   if (MOCK.recreate.active) throw new Error("recreate already running");
-  MOCK.recreate = { active: true, tick: 0, error: null };
+  MOCK.recreate = {
+    active: true,
+    tick: 0,
+    error: null,
+    cancelled: false,
+    layers: "none",
+    last: MOCK.recreate.last,
+  };
 }
+
+export async function cancelRecreate(): Promise<void> {
+  if (isTauri()) return invoke("cancel_recreate");
+  if (!MOCK.recreate.active) throw new Error("no recreate is running");
+  MOCK.recreate.cancelled = true;
+  MOCK.recreate.active = false;
+}
+
+/** Mock fixture layers: 4 layers, totals known, advancing with `tick`. */
+const MOCK_LAYER_IDS = ["a1b2c3d4e5f6", "7f0e91aa22b3", "c0ffee123456", "deadbeef0001"];
+const MOCK_LAYER_TOTALS = [45_600_000, 88_400_000, 12_897_280, 3_200_000];
+
+function mockLayers(tick: number): LayerProgress[] {
+  return MOCK_LAYER_IDS.map((id, i) => {
+    const total = MOCK_LAYER_TOTALS[i];
+    // each layer takes 3 ticks to come in, staggered by its index
+    const p = Math.max(0, Math.min(1, (tick - 8 - i * 3) / 3));
+    const done = Math.round(total * p);
+    const phase =
+      p <= 0 ? "waiting" : p < 0.55 ? "downloading" : p < 0.85 ? "extracting" : "done";
+    return {
+      id,
+      phase,
+      done,
+      total,
+      pct: p <= 0 ? 0 : Math.min(100, Math.round(p * 100)),
+      rateBps: phase === "downloading" ? 12_400_000 : 0,
+      etaS: phase === "downloading" ? Math.max(1, Math.round((total - done) / 12_400_000)) : 0,
+    };
+  });
+}
+
+const MOCK_RUN_LOG = [
+  "── RESOLVE SETUP",
+  "   resolving configuration…",
+  "     kit        zot.byte.art/blackbox/pi-kit:20261220.145304.319",
+  "   ✓ configuration resolved",
+  "── PREPARE IMAGE",
+  "   → pull zot.byte.art/blackbox/pi-agent:20261220.145304.319",
+  "a1b2c3d4e5f6: Pulling fs layer",
+  "7f0e91aa22b3: Downloading  12.3MB/45.6MB",
+  "c0ffee123456: Extracting   34MB/88.4MB",
+  "Status: Downloaded newer image",
+];
 
 export async function getRecreateState(): Promise<RecreateState> {
   if (isTauri()) return invoke<RecreateState>("get_recreate_state");
-  const { active, tick, error } = MOCK.recreate;
-  if (active) {
-    const next = tick + 1;
-    MOCK.recreate.tick = next;
-    if (next >= RECREATE_STEPS.length + 1) MOCK.recreate.active = false;
+  const m = MOCK.recreate;
+  if (m.active) {
+    m.tick += 1;
+    if (m.tick >= 8) m.layers = "docker";
+    if (m.tick >= RECREATE_STEPS.length + 12) {
+      m.active = false;
+      m.last = {
+        at_ms: Date.now(),
+        status: "ok",
+        step: "",
+        error: "",
+        from_kit: "zot.byte.art/blackbox/pi-kit:20261213.193449.220",
+        to_kit: "zot.byte.art/blackbox/pi-kit:20261220.145304.319",
+        ms: 421_000,
+        layers: m.layers,
+      };
+    }
+  } else if (m.cancelled && m.last?.status !== "cancelled") {
+    m.last = {
+      at_ms: Date.now(),
+      status: "cancelled",
+      step: "run -d",
+      error: "",
+      from_kit: "zot.byte.art/blackbox/pi-kit:20261213.193449.220",
+      to_kit: "zot.byte.art/blackbox/pi-kit:20261220.145304.319",
+      ms: 180_000,
+      layers: m.layers,
+    };
   }
-  const t = MOCK.recreate.tick;
-  const steps = RECREATE_STEPS.map((label, i) => ({
-    label,
-    status: t > i + 1 ? ("done" as const) : t === i + 1 ? ("active" as const) : ("pending" as const),
-  }));
-  return { active: MOCK.recreate.active, steps, error };
+  const t = m.tick;
+  const steps = RECREATE_STEPS.map((label, i) => {
+    const runIdx = 2;
+    const status = m.cancelled && i >= runIdx
+      ? (i === runIdx ? ("skipped" as const) : ("pending" as const))
+      : t > i + 1 ? ("done" as const) : t === i + 1 ? ("active" as const) : ("pending" as const);
+    const isRun = i === runIdx;
+    const done = isRun && (status === "done" || m.tick >= RECREATE_STEPS.length + 12);
+    const layers = isRun && m.layers === "docker" ? mockLayers(t) : [];
+    return {
+      label,
+      status,
+      ms: status === "done" || status === "skipped" ? (isRun ? 380_000 : 1_200 + i * 400) : 0,
+      detail: isRun && layers.length
+        ? `pull ${layers.filter((l) => l.phase === "done").length}/${layers.length} layers · 12.4 MB/s`
+        : i === 1 && status === "done"
+          ? "zot.byte.art/blackbox/pi-kit:20261220.145304.319"
+          : status === "skipped" ? "stopped by user" : "",
+      log: isRun && t > 6 ? MOCK_RUN_LOG.slice(0, Math.min(MOCK_RUN_LOG.length, t - 5)) : [],
+      layers,
+      layersKnown: layers.length > 0,
+      // keep the mock's own view of `done` for the finished-run case
+      ...(done ? {} : {}),
+    };
+  });
+  return { active: m.active, steps, error: m.error, cancelled: m.cancelled, last: m.last };
+}
+
+function mockDiagnosticsText(st: RecreateState): string {
+  const lines = [
+    "pi-supervisor recreate diagnostics",
+    "=================================",
+    "app            : pi-supervisor 0.1.0 (mock)",
+    "sbx            : sbx v0.46.0",
+    "sandbox name   : pi-ai",
+    "kit (current)  : zot.byte.art/blackbox/pi-kit:20261220.145304.319",
+    "workspace      : C:\\Users\\ele\\Tea",
+    "run timeout    : none (Stop button only)",
+    "",
+    "timeline",
+    "--------",
+  ];
+  st.steps.forEach((s, i) => {
+    lines.push(`${i}. [${s.status}] ${s.label}${s.ms ? ` · ${s.ms} ms` : ""}${s.detail ? ` · ${s.detail}` : ""}`);
+    s.log.forEach((l) => lines.push(`   | ${l}`));
+  });
+  return lines.join("\n");
+}
+
+export async function getRecreateDiagnostics(): Promise<string> {
+  if (isTauri()) return invoke<string>("get_recreate_diagnostics");
+  return mockDiagnosticsText(await getRecreateState());
+}
+
+/** Mock clipboard failure switch: set `window.__pisuMockClipboardFail = true`. */
+export async function copyRecreateDiagnostics(): Promise<string> {
+  if (isTauri()) return invoke<string>("copy_recreate_diagnostics");
+  const text = await getRecreateDiagnostics();
+  if ((window as unknown as { __pisuMockClipboardFail?: boolean }).__pisuMockClipboardFail) {
+    throw new Error("clipboard unavailable: Set-Clipboard failed — text returned instead");
+  }
+  return text;
 }
 
 export async function pushTokens(): Promise<string> {

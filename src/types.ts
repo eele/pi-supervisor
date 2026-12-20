@@ -24,17 +24,60 @@ export interface SandboxInfo {
   kit_repo: string;
 }
 
-export type StepStatus = "pending" | "active" | "done" | "error";
+export type StepStatus =
+  | "pending"
+  | "active"
+  | "done"
+  | "error"
+  | "skipped";
+
+/** One layer row of a runtime pull (only present when the stream has them). */
+export interface LayerProgress {
+  id: string;
+  phase: string;
+  done: number;
+  /** 0 = the runtime never declared a total for this layer. */
+  total: number;
+  /** 0-100, and always 0 while total is 0 — never a made-up number. */
+  pct: number;
+  rateBps: number;
+  etaS: number;
+}
 
 export interface RecreateStep {
   label: string;
   status: StepStatus;
+  ms: number;
+  /** one-line summary (resolved tag, "pull 3/9 · 412 MB/780 MB · 12 MB/s") */
+  detail: string;
+  /** raw output tail, newest last */
+  log: string[];
+  layers: LayerProgress[];
+  /** true only when every layer declares a total → percentages are real */
+  layersKnown: boolean;
+}
+
+/** Outcome of the most recent recreate (snake_case: it comes from config.json). */
+export interface RecreateLast {
+  at_ms: number;
+  status: "ok" | "error" | "cancelled" | string;
+  step: string;
+  error: string;
+  from_kit: string;
+  to_kit: string;
+  ms: number;
+  /** "docker" when per-layer rows were seen, "none" for a section-only stream */
+  layers: string;
 }
 
 export interface RecreateState {
   active: boolean;
   steps: RecreateStep[];
   error: string | null;
+  /** the user pressed Stop (distinct from a failure) */
+  cancelled: boolean;
+  /** persisted result of the last recreate — survives a restart */
+  last: RecreateLast | null;
 }
 
 export interface SessionRow {
