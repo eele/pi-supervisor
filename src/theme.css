@@ -557,6 +557,14 @@ body {
   border-radius: var(--radius-card);
   box-shadow: var(--shadow-card);
   overflow: hidden;
+  /* `clip`, not just `hidden`: an `overflow:hidden` box is *still scrollable*
+     — only its scrollbars are gone — and the browser scrolls it to whatever
+     control takes focus. With four panels laid out in one 400 % row, clicking
+     Recreate slid the track until the neighbour tab's content covered the
+     active one (measured: the Sandbox panel at x = -1069 with Sandbox
+     selected). `clip` removes the scrolling mechanism itself, so the shift is
+     impossible; the line above stays for an engine without `clip`. */
+  overflow: clip;
   display: flex;
 }
 
@@ -580,6 +588,15 @@ body {
   display: flex;
   flex-direction: column;
   padding: 10px 14px;
+  /* Each panel scrolls on its own. Without this the Sandbox tab's timeline
+     grew past the card and `.tab-content` cut it off: in a 380 px window the
+     Recreate button was not on screen and nothing could bring it back. The
+     scrollbar lands on the panel's right edge, which for the visible panel is
+     the window's right edge. `clip` sideways, so focusing a wide row cannot
+     slide the panel horizontally either. */
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
 }
 
 /* ─── Sessions list ─────────────────────────────────────────── */
@@ -863,6 +880,38 @@ body {
   list-style: none;
   margin: 0;
   padding: 0;
+}
+/* The fold: the nodes stay in the DOM (diagnostics, test ids) but a folded
+   timeline must actually take no room, and `display:flex` on .tl-node would
+   otherwise beat the [hidden] attribute's UA rule. */
+.recreate-timeline .tl-steps[hidden] {
+  display: none;
+}
+/* Head line doubles as the fold control. */
+.recreate-timeline .tl-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.recreate-timeline .tl-chev {
+  flex-shrink: 0;
+  width: 10px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1;
+}
+.recreate-timeline .tl-fold-hint {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .recreate-timeline .tl-node {
   display: flex;

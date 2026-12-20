@@ -570,3 +570,75 @@ test("the aggregate bar shows size and layer count from the registry manifest", 
   await page.locator('[data-testid="step-layers-2"]').click();
   await expect(page.locator('[data-testid="layer-row-2-0"]')).toBeVisible();
 });
+
+test("a finished run folds the timeline away, and the fold is the user's to undo", async ({
+  page,
+}) => {
+  await startRecreate(page);
+  const first = page.locator('[data-testid="ticker-step-0"]');
+  await expect(first).toBeVisible({ timeout: 5000 }); // running: unfolded
+  // let the mock run reach its finished frame
+  await page.evaluate(() => (window as any).__mock.setRecreate({ active: true, tick: 90 }));
+  await expect(page.locator('[data-testid="step-ticker"]')).toContainText(
+    "recreate finished",
+    { timeout: 10000 }
+  );
+  // folded: the nodes take no room, the head line + a one-line summary stay
+  await expect(first).toBeHidden();
+  await expect(page.locator('[data-testid="recreate-fold-hint"]')).toContainText("step");
+  await expect(page.locator('[data-testid="btn-recreate"]')).toBeInViewport();
+  // expand again — the detail is diagnostics, not decoration
+  await page.locator('[data-testid="recreate-toggle"]').click();
+  await expect(first).toBeVisible();
+  await expect(page.locator('[data-testid="ticker-step-4"]')).toBeVisible();
+});
+
+test("the sandbox tab scrolls: a short window cannot cut the timeline off", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 380 });
+  await startRecreate(page);
+  await page.evaluate(() =>
+    // tick 12 stays under the mock's finish threshold (steps + 12): a run that
+    // had already finished would fold, and a folded timeline cannot scroll.
+    (window as any).__mock.setRecreate({ active: true, tick: 12, layers: "sbx", hold: true })
+  );
+  await expect(page.locator('[data-testid="ticker-step-2"]')).toBeVisible({ timeout: 5000 });
+  const panel = page.locator('.tab-panel[aria-label="Sandbox"]');
+  // the panel owns the overflow instead of the card growing into clipped space
+  await expect
+    .poll(() => panel.evaluate((n) => n.scrollHeight - n.clientHeight), { timeout: 5000 })
+    .toBeGreaterThan(0);
+  // what "reachable" means: a short window can scroll the panel until any
+  // given part of the timeline is on screen (this failed before: the card grew
+  // past the panel and `.tab-content { overflow:hidden }` swallowed it)
+  await page.locator('[data-testid="step-layers-2"]').scrollIntoViewIfNeeded();
+  await expect(page.locator('[data-testid="step-layers-2"]')).toBeInViewport();
+  // and when the run finishes the fold shortens the page — the controls below
+  // the timeline are a scroll away, which is all a 380 px window can promise
+  await panel.evaluate((n) => {
+    n.scrollTop = 0;
+  });
+  await page.evaluate(() => (window as any).__mock.setRecreate({ active: true, tick: 90 }));
+  await expect(page.locator('[data-testid="btn-recreate"]')).toBeVisible({ timeout: 10000 });
+  await page.locator('[data-testid="btn-recreate"]').scrollIntoViewIfNeeded();
+  await expect(page.locator('[data-testid="btn-recreate"]')).toBeInViewport();
+});
+
+test("focusing a control inside a tab cannot slide the track out of the card", async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 600 });
+  await page.goto("/");
+  await page.click('[data-testid="tab-sandbox"]');
+  // focus moves *inside* a 400 %-wide row: an `overflow:hidden` card would
+  // scroll it to the focused control and paint the neighbour tab over the
+  // active one, which is what "the timeline covers the rest of the page" was.
+  const btn = page.locator('[data-testid="btn-recreate"]');
+  await expect(btn).toBeVisible({ timeout: 8000 });
+  await btn.click();
+  await page.locator('[data-testid="btn-confirm-yes"]').click();
+  await expect(page.locator('[data-testid="step-ticker"]')).toBeVisible({ timeout: 5000 });
+  const shift = await page.evaluate(() => {
+    const c = document.querySelector(".tab-content")!.getBoundingClientRect();
+    const p = document.querySelector('.tab-panel[aria-label="Sandbox"]')!.getBoundingClientRect();
+    return Math.round(Math.abs(p.x - c.x));
+  });
+  expect(shift).toBeLessThan(2);
+});

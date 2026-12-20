@@ -241,9 +241,23 @@ impl PullLog {
         // A half-known total is worse than none: `bytes_total` is the number
         // under the bar, so it is published only when it can be trusted, and
         // `pct == -1` sends the UI to the indeterminate stripe.
-        let (bytes_total, source) = if self.plan_total > 0 && self.known {
+        //
+        // "trusted" includes *covering the stream*. The live failure this
+        // guards: the manifest answer came back as the 2 children of an index
+        // (13 KB) while `sbx` printed 54 units, and the old rule still called
+        // that `manifest` — the bar filled at "785.8 MB / 785.8 MB" (an
+        // observed sum, which is a floor and not a total) beside a "54/2
+        // layers" fraction. A plan that fewer units than the stream has seen
+        // explains nothing, so nothing is published.
+        let plan_covers = self.plan_total > 0
+            && self.unresolved == 0
+            && self.total_layers.map_or(true, |t| t >= layers_done);
+        let stream_complete = !self.layers.is_empty()
+            && self.unresolved == 0
+            && self.layers.iter().all(|l| l.total > 0);
+        let (bytes_total, source) = if self.known && plan_covers {
             (self.bytes_total, "manifest")
-        } else if self.known && self.bytes_total > 0 {
+        } else if self.known && stream_complete {
             (self.bytes_total, "stream")
         } else {
             (0, "none")
@@ -1005,7 +1019,10 @@ error: failed to create sandbox: request failed: 503 Service Unavailable: pull f
         p.feed("deadbeefcafe downloaded"); // not in the manifest at all
         let a = p.aggregate();
         assert_eq!(a.unresolved, 1);
-        assert_eq!(a.bytes_total, 1_000, "clamped, never 1.0 kB / 1.0 kB of nonsense");
+        // Nothing is published, not a clamped 1.0 kB: a unit the plan cannot
+        // price means the plan does not describe this stream, so it is not a
+        // denominator either (see `a_plan_that_cannot_explain_the_stream_...`).
+        assert_eq!((a.bytes_total, a.pct, a.source.as_str()), (0, -1, "none"));
         assert!(p.summary().contains("1 not in manifest"), "{}", p.summary());
     }
 
@@ -1032,5 +1049,28 @@ error: failed to create sandbox: request failed: 503 Service Unavailable: pull f
         assert_eq!(p.image_ref(), None);
         p.feed("     image        zot.byte.art/blackbox/pi-agent:20261218.092933.308");
         assert_eq!(p.image_ref(), Some("zot.byte.art/blackbox/pi-agent:20261218.092933.308"));
+    }
+
+    #[test]
+    fn a_plan_that_cannot_explain_the_stream_publishes_no_fraction() {
+        // Exactly what happened against the live registry: the plan came back
+        // as the 2 children of an index (kilobytes) while sbx printed units
+        // the plan had never heard of. The old rule still called that source
+        // "manifest", filled the bar from an observed sum, and printed
+        // "54/2 layers". A plan smaller than the stream explains nothing.
+        let mut p = PullLog::default();
+        p.set_plan(vec![(dig("8f0e85e7e561"), 857), (dig("2aa292c89d82"), 13008)], 13865);
+        p.feed("8f0e85e7e561 downloaded");
+        p.feed("2aa292c89d82 downloaded");
+        p.feed("7ba1eedba460 downloaded 162.2 MB");
+        p.feed("ce7aee0c628b downloaded 519.2 MB");
+        p.feed("fbbf36056b16 downloaded");
+        let a = p.aggregate();
+        assert_eq!(a.source, "none", "a plan that covers 2 of 5 units is not a denominator");
+        assert_eq!(a.bytes_total, 0, "no number under the bar");
+        assert_eq!(a.pct, -1, "draw the stripe");
+        assert_eq!(a.layers_total, 0, "never publish 5/2");
+        assert!(a.unresolved > 0, "the unpriced rows are named, not hidden");
+        assert!(a.bytes_done > 0, "what did move is still worth showing: {a:?}");
     }
 }

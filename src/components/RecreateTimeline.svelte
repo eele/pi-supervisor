@@ -26,6 +26,32 @@
     busyCopy = false,
   }: Props = $props();
 
+  /**
+   * The timeline is the tallest thing in the tab and it stays on screen after
+   * the run ends (that is the persisted last-recreate result), so in a short
+   * window it pushed everything below it out of sight. Once a run is over it
+   * folds into its head line; a failed run stays open because the log *is* the
+   * diagnosis. Expanding after that is the user's call and sticks.
+   */
+  let open = $state(false);
+  let adopted = false; // the first pass adopts whatever state we restored
+  let wasActive = false;
+  $effect(() => {
+    const a = rec.active;
+    if (!adopted) {
+      open = a || !!rec.error;
+      adopted = true;
+    } else if (a !== wasActive) {
+      open = a ? true : !!rec.error; // start: unfold; end: fold unless it failed
+    }
+    wasActive = a;
+  });
+
+  /** Bytes the biggest step moved — the one number worth showing folded. */
+  const pulledBytes = $derived(
+    rec.steps.reduce((a, s) => Math.max(a, s.progress?.bytesDone ?? 0), 0)
+  );
+
   /** Stop is destructive mid-pull: it needs a second click within 5 s. */
   let armed = $state(false);
   let disarmTimer: ReturnType<typeof setTimeout> | undefined = $state();
@@ -158,19 +184,36 @@
 
 <div class="recreate-timeline" data-testid="step-ticker">
   <div class="tl-head">
-    <span class="tl-title">
-      {#if rec.active}
-        recreating…<span class="tl-muted" data-testid="recreate-elapsed"
-          >{fmtMs(runMs) || "0 ms"} so far</span
-        >
-      {:else if rec.cancelled}
-        recreate stopped
-      {:else if rec.error}
-        recreate failed
-      {:else}
-        recreate finished
-      {/if}
-    </span>
+    <button
+      class="tl-toggle"
+      onclick={() => (open = !open)}
+      aria-expanded={open}
+      title={open ? "Collapse the timeline" : "Expand the timeline"}
+      data-testid="recreate-toggle"
+    >
+      <span class="tl-chev" aria-hidden="true">{open ? "▾" : "▸"}</span>
+      <span class="tl-title">
+        {#if rec.active}
+          recreating…<span class="tl-muted" data-testid="recreate-elapsed"
+            >{fmtMs(runMs) || "0 ms"} so far</span
+          >
+        {:else if rec.cancelled}
+          recreate stopped
+        {:else if rec.error}
+          recreate failed
+        {:else}
+          recreate finished
+        {/if}
+      </span>
+    </button>
+    {#if !rec.active && !open}
+      <!-- what the fold hides, in the one line that stays -->
+      <span class="tl-muted tl-fold-hint" data-testid="recreate-fold-hint">
+        {rec.steps.length} step{rec.steps.length === 1 ? "" : "s"} ·
+        {fmtMs(totalMs) || "0 ms"}{#if pulledBytes > 0}
+          · {fmtBytes(pulledBytes)} pulled{/if}
+      </span>
+    {/if}
     <span class="spacer"></span>
     <button
       class="btn btn-mini"
@@ -207,7 +250,7 @@
     {/if}
   </div>
 
-  <ol class="tl-steps" role="list">
+  <ol class="tl-steps" role="list" hidden={!open}>
     {#each rec.steps as s, i (i)}
       <li
         class="tl-node st-{s.status}"
@@ -265,10 +308,14 @@
                 {:else}
                   {p.bytesDone > 0 ? fmtBytes(p.bytesDone) + " so far" : "starting"}
                 {/if}
-                {#if p.layersTotal > 0}
+                {#if p.layersTotal > 0 && p.layersTotal >= p.layersDone}
                   · {p.layersDone}/{p.layersTotal} layers
                 {:else if p.layersDone > 0}
-                  · {p.layersDone} layer{p.layersDone === 1 ? "" : "s"}
+                  <!-- a denominator smaller than what already printed is not a
+                       denominator: the live plan came back as 2 index children
+                       against 54 printed units, and "54/2 layers" is not a
+                       fact anyone should be shown. -->
+                  · {p.layersDone} layer{p.layersDone === 1 ? "" : "s"} so far
                 {/if}
                 {#if p.bytesTotal > 0 && p.rateBps > 0}
                   · {fmtBytes(p.rateBps)}/s

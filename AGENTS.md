@@ -229,19 +229,27 @@ positive control against the fork DB.
   `/v2/<repo>/manifests/<tag>` for the image **sbx named** (`PullLog::image_ref`,
   i.e. `pi-agent`, *not* the `pi-kit` ref — a different repo, wrong bytes),
   in a detached thread while the pull is already streaming, and
-  `PullLog::set_plan` prices the rows that printed no size. Two facts about
+  `PullLog::set_plan` prices the rows that printed no size. Three facts about
   this registry are load-bearing and locked down by
   `src-tauri/fixtures/zot_index_pi-agent.json`,
   `zot_child_manifest_pi-agent_amd64.json` and `zot_manifest_pi-kit.json`:
-  an index's **child** manifest answers `MANIFEST_UNKNOWN` (404) on
-  `/manifests/<digest>` but serves the identical bytes on `/blobs/<digest>`
-  (`zot::fetch_doc` must keep that fallback or the plan comes back empty for
-  exactly the images that get pulled), and a layer digest can appear **twice**
+  an index's **child** manifest is unreachable as a manifest (`/manifests/<digest>`
+  answers `MANIFEST_UNKNOWN` (404) and intermittently just times out) while
+  `/blobs/` serves the identical bytes — and the blob route parses its
+  reference as a digest, so it wants the `sha256:` prefix back:
+  `blobs/sha256:<hex>` → 200, `blobs/<hex>` → 400 `DIGEST_INVALID` (measured,
+  same moment, same digest). `zot::fetch_doc` must keep that fallback with
+  `blob_ref`, or the plan comes back as the 2 index children for exactly the
+  images that get pulled. A layer digest can appear **twice**
   in one manifest (`4f4fb700ef54`) while the blob is fetched once, so
   `Plan::push` dedupes it rather than inflating the denominator. Never replace
   a real total with a guess: `Aggregate.bytes_total` stays 0 and `pct` -1 when
-  the manifest did not answer (docker.io is unreachable on this host), which
-  the UI must draw as the indeterminate stripe. A per-layer row may only show a percentage
+  the manifest did not answer (docker.io is unreachable on this host) **or when
+  it fails to cover the stream** — `unresolved > 0`, or fewer planned units
+  than `sbx` has already printed. That guard is what stops the live failure
+  where a 2-unit plan against 54 printed units drew "54/2 layers" and a full
+  bar at "785.8 MB / 785.8 MB" (an observed sum is a floor, not a total),
+  which the UI must draw as the indeterminate stripe. A per-layer row may only show a percentage
   when `LayerProgress::known` is true; layers that finished with an id the
   manifest does not list are counted in `Aggregate::unresolved` and **named**
   in the summary, never absorbed into the arithmetic. The progress aggregate is
@@ -253,6 +261,14 @@ positive control against the fork DB.
   header at `492 + 37 = 529 ms` for six minutes. The log pane keeps itself
   pinned to the newest line (`followLog` in `RecreateTimeline.svelte`) — a log
   that grows off-screen reads exactly like a hung pull.
+- A finished run **folds** the timeline (`open` in `RecreateTimeline.svelte`,
+  `hidden` on the `<ol>` so the nodes stay in the DOM for diagnostics and test
+  ids): the persisted last-recreate result otherwise sits on screen forever.
+  A failed run stays open because its log *is* the diagnosis, and the head-line
+  toggle is the user's, so expanding sticks. Related: `.tab-panel` owns
+  vertical scrolling (`overflow-y:auto`) — `.tab-content` is `overflow:hidden`,
+  so a tall card the panel does not scroll is not "clipped", it is
+  unreachable (a 380 px window hid the Recreate button completely).
 - Sandbox state must always come from `sbx list` / `sbx inspect`, never from
   `docker ps --filter name=pi-` — the sandbox-chip assertion in `fork.spec.ts`
   is there to keep that from regressing.

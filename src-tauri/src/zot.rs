@@ -212,14 +212,40 @@ fn fetch_doc(host: &str, path: &str, reference: &str, tls: bool) -> Result<serde
     match get_json(&url) {
         Ok(v) => Ok(v),
         Err(e) => {
-            if reference.len() >= 32 {
-                let blob = doc_url(host, path, reference, tls, false);
+            if is_digest(reference) {
+                let blob = doc_url(host, path, &blob_ref(reference), tls, false);
                 get_json(&blob).map_err(|e2| format!("{url}: {e} | {blob}: {e2}"))
             } else {
                 Err(format!("{url}: {e}"))
             }
         }
     }
+}
+
+/// A reference that names a digest, with or without the algorithm prefix
+/// (`sha256:<64 hex>` from a manifest, or the bare hex `digest_of` returns).
+/// A timestamp tag is not one: it carries dots and is shorter than a digest.
+fn is_digest(reference: &str) -> bool {
+    let hex = reference
+        .rsplit_once(':')
+        .map(|(_, h)| h)
+        .unwrap_or(reference);
+    hex.len() >= 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// zot's blob route parses the reference as a *digest*, so it wants the
+/// algorithm prefix a manifest declares it with. Measured on this registry:
+/// `blobs/sha256:<64 hex>` → 200 (the 13,008-byte child manifest), `blobs/<64
+/// hex>` → 400 `DIGEST_INVALID`. `digest_of` strips that prefix to key the
+/// plan (sbx prints 12-hex ids), so it has to go back on before the URL.
+fn blob_ref(reference: &str) -> String {
+    if reference.contains(':') {
+        return reference.to_string();
+    }
+    if reference.len() == 64 && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return format!("sha256:{reference}");
+    }
+    reference.to_string()
 }
 
 fn doc_url(host: &str, path: &str, reference: &str, tls: bool, manifest: bool) -> String {
@@ -399,6 +425,47 @@ mod tests {
             {"digest": "sha256:attest", "platform": {"os": "unknown", "architecture": "unknown"}}
         ]});
         assert_eq!(pick_sub_manifest(&only_attest).as_deref(), Some("attest"));
+    }
+
+    /// Live probe, off by default:
+    /// `cargo test --bin pi-supervisor -- --ignored --nocapture plan_against`
+    /// Run it when the numbers on screen look wrong — it prints both routes
+    /// for an index child separately, which is where the plan breaks.
+    #[test]
+    #[ignore = "needs the live registry"]
+    fn plan_against_the_live_registry() {
+        let repo = "zot.byte.art/blackbox/pi-agent";
+        let tag = fetch_newest_tag(repo).expect("tags/list");
+        let image = format!("{repo}:{tag}");
+        match image_plan(&image) {
+            Ok(p) => println!("PLAN {image}: {} units, {} bytes", p.layers.len(), p.total),
+            Err(e) => println!("PLAN {image}: ERR {e}"),
+        }
+        let (host, path, tag) = split_ref(&image).unwrap();
+        let doc = fetch_doc(&host, &path, &tag, true).expect("index");
+        let sub = pick_sub_manifest(&doc).expect("child digest");
+        let n = |v: &serde_json::Value| v.get("layers").and_then(|l| l.as_array()).map(|a| a.len());
+        println!("index children={}, child={}", doc["manifests"].as_array().map_or(0, |a| a.len()), sub);
+        let m = get_json(&doc_url(&host, &path, &sub, true, true));
+        let b = get_json(&doc_url(&host, &path, &sub, true, false));
+        println!("manifests route: {}", match &m { Ok(v) => format!("{} layers", n(v).unwrap_or(0)), Err(e) => format!("ERR {e}") });
+        println!("blobs route:     {}", match &b { Ok(v) => format!("{} layers", n(v).unwrap_or(0)), Err(e) => format!("ERR {e}") });
+    }
+
+    #[test]
+    fn the_blob_route_carries_the_digest_prefix_back() {
+        let hex = "8f0e85e7e561c0d7133b1fce6e3bf25599d4c3dbb7e9915ea4d2b780eb1c84f2";
+        // Measured here: `blobs/sha256:<hex>` → 200 with the 13,008-byte child
+        // manifest, `blobs/<hex>` → 400 DIGEST_INVALID. Keying the plan with
+        // the stripped digest (sbx prints 12-hex ids) is fine; the URL is not.
+        assert_eq!(blob_ref(hex), format!("sha256:{hex}"));
+        assert_eq!(blob_ref(&format!("sha256:{hex}")), format!("sha256:{hex}"));
+        assert_eq!(blob_ref("latest"), "latest");
+        assert!(is_digest(hex) && is_digest(&format!("sha256:{hex}")));
+        assert!(!is_digest("20261220.145304.319"), "a timestamp tag is not a digest");
+        assert!(!is_digest("latest"));
+        let u = doc_url("zot.byte.art", "blackbox/pi-agent", &blob_ref(hex), true, false);
+        assert!(u.ends_with(&format!("/blobs/sha256:{hex}")), "{u}");
     }
 
     #[test]

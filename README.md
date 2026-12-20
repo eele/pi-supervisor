@@ -58,15 +58,22 @@ its own bar only on a terminal and falls back to one line per **finished**
 layer in a pipe — so the totals are read from the **registry manifest**
 (`GET /v2/<repo>/manifests/<tag>`, in parallel with the pull, for the image
 sbx named — `pi-agent`, not the kit). Those byte counts are what the pull
-moves, so they are read, not estimated. Two things about this registry are
+moves, so they are read, not estimated. Three things about this registry are
 load-bearing and captured in `src-tauri/fixtures/zot_*.json`: an index's child
-manifest answers `MANIFEST_UNKNOWN` on `/manifests/<digest>` while serving the
-same bytes on `/blobs/<digest>` (`zot::fetch_doc` falls back), and a layer
-digest can be listed twice (`4f4fb700ef54`) while the blob is fetched once, so
-the plan dedupes it instead of inflating the denominator.
+manifest is not reachable as a manifest at all (`/manifests/<digest>` answers
+`MANIFEST_UNKNOWN`, and sometimes does not answer), while `/blobs/` serves the
+identical bytes — but the blob route parses its reference as a *digest*, so it
+needs the `sha256:` prefix: `/blobs/sha256:<hex>` returns 200, `/blobs/<hex>`
+returns `DIGEST_INVALID` (400) (`zot::fetch_doc` falls back with the prefix put
+back on); a layer digest can be listed twice (`4f4fb700ef54`) while the blob is
+fetched once, so the plan dedupes it instead of inflating the denominator; and
+`sbx` prints the index's children as units of their own, so they count too.
 
 Honesty rule: a percentage needs a real total, and `bytesTotal` is published
-only when it can be trusted. With no manifest (docker.io is unreachable from
+only when it can be trusted — including *covering the stream*: a manifest that
+named fewer units than `sbx` has printed is not a denominator, so nothing is
+published rather than a "54/2 layers" fraction or a bar filled from an observed
+sum. With no manifest (docker.io is unreachable from
 this network) and some layer printing no size, the bar is striped,
 indeterminate, and says `total size unknown` — no number anywhere. Layers that
 finish with an id the manifest does not list are counted and **named**
