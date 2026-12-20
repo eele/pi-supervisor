@@ -96,6 +96,20 @@ pub struct Plan {
     pub total: u64,
 }
 
+impl Plan {
+    /// Add one unit of the pull. A digest already in the plan is skipped: the
+    /// real pi-agent manifest lists `4f4fb700ef54` twice, and a blob that is
+    /// already on disk is fetched once, so counting it twice would inflate the
+    /// denominator the bar is measured against.
+    fn push(&mut self, digest: String, size: u64) {
+        if self.layers.iter().any(|(d, _)| d == &digest) {
+            return;
+        }
+        self.layers.push((digest, size));
+        self.total += size;
+    }
+}
+
 /// Ask for a schema we can read, in the order we prefer to parse it.
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
      application/vnd.oci.image.manifest.v1+json, \
@@ -134,57 +148,124 @@ pub fn image_plan(image: &str) -> Result<Plan, String> {
         split_ref(image).ok_or_else(|| format!("not a registry reference: {image}"))?;
     let mut errs = Vec::new();
     for tls in [true, false] {
-        match fetch_plan(&host, &path, &tag, tls, 0) {
+        match plan_at(&host, &path, &tag, tls) {
             Ok(p) if !p.layers.is_empty() => return Ok(p),
-            Ok(_) => errs.push(format!("{}: manifest lists no layers", manifest_url(&host, &path, &tag, tls))),
+            Ok(_) => errs.push(format!(
+                "{}: no layers in any document",
+                doc_url(&host, &path, &tag, tls, true)
+            )),
             Err(e) => errs.push(e),
         }
     }
     Err(errs.join(" | "))
 }
 
-/// `reference` is a tag on the first hop, a digest after following an index.
-/// `depth` keeps a self-referencing index from recursing forever.
-fn fetch_plan(host: &str, path: &str, reference: &str, tls: bool, depth: u8) -> Result<Plan, String> {
-    let url = manifest_url(host, path, reference, tls);
-    let body: serde_json::Value = ureq::get(&url)
+/// The plan behind one reference. A plain manifest is itself; an index is its
+/// children PLUS the config and layers of the child this machine pulls —
+/// which is what `sbx` prints, verified against zot.byte.art and the layer ids
+/// of a live `sbx create` (`8f0e85e7e561` = the amd64 child document,
+/// `5a847a007013`/`41634c202057`/… = its layers).
+fn plan_at(host: &str, path: &str, reference: &str, tls: bool) -> Result<Plan, String> {
+    let doc = fetch_doc(host, path, reference, tls)?;
+    // A child that will not answer must not cost the whole plan: what was
+    // collected still stands, and the rows it cannot price get named in the UI
+    // instead of being guessed at.
+    let child = match doc.get("manifests") {
+        Some(_) => pick_sub_manifest(&doc).and_then(|d| fetch_doc(host, path, &d, tls).ok()),
+        None => None,
+    };
+    Ok(plan_from_docs(&doc, child.as_ref()))
+}
+
+/// Pure document → plan (no network), so the real captured registry answers
+/// in `src-tauri/fixtures/` can be asserted on.
+fn plan_from_docs(doc: &serde_json::Value, child: Option<&serde_json::Value>) -> Plan {
+    let mut plan = Plan::default();
+    if let Some(children) = doc.get("manifests").and_then(|m| m.as_array()) {
+        // `sbx` pulls the index children as units and prints them by digest
+        // (`8f0e85e7e561 downloaded` is the linux/amd64 image manifest itself,
+        // not a layer), so each child document counts with the size the index
+        // declares for it.
+        for c in children.iter() {
+            let dig = digest_of(c);
+            let size = c.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+            if !dig.is_empty() {
+                plan.push(dig, size);
+            }
+        }
+        if let Some(c) = child {
+            add_manifest(&mut plan, c);
+        }
+        return plan;
+    }
+    add_manifest(&mut plan, doc);
+    plan
+}
+
+/// GET one document. `manifests/<ref>` first; a digest reference falls back to
+/// `blobs/<ref>` because zot answers `MANIFEST_UNKNOWN` (404) for the children
+/// of an index while serving the identical bytes as a blob — measured here:
+/// `manifests/<child>` 404, `blobs/<child>` 200, same 13,008 bytes. Without
+/// that fallback the plan would be empty for exactly the images that matter.
+fn fetch_doc(host: &str, path: &str, reference: &str, tls: bool) -> Result<serde_json::Value, String> {
+    let url = doc_url(host, path, reference, tls, true);
+    match get_json(&url) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if reference.len() >= 32 {
+                let blob = doc_url(host, path, reference, tls, false);
+                get_json(&blob).map_err(|e2| format!("{url}: {e} | {blob}: {e2}"))
+            } else {
+                Err(format!("{url}: {e}"))
+            }
+        }
+    }
+}
+
+fn doc_url(host: &str, path: &str, reference: &str, tls: bool, manifest: bool) -> String {
+    let scheme = if tls { "https" } else { "http" };
+    let kind = if manifest { "manifests" } else { "blobs" };
+    format!("{scheme}://{host}/v2/{path}/{kind}/{reference}")
+}
+
+fn get_json(url: &str) -> Result<serde_json::Value, String> {
+    ureq::get(url)
         .timeout(MANIFEST_TIMEOUT)
         .set("Accept", MANIFEST_ACCEPT)
         .call()
-        .map_err(|e| format!("{url}: {e}"))?
+        .map_err(|e| e.to_string())?
         .into_json()
-        .map_err(|e| format!("{url}: bad manifest JSON: {e}"))?;
-    // A multi-arch image is an index that names the real manifest; follow it
-    // exactly once (depth-capped).
-    if let Some(dig) = pick_sub_manifest(&body) {
-        if depth >= 1 {
-            return Err(format!("{url}: nested index deeper than one level"));
-        }
-        return fetch_plan(host, path, &dig, tls, depth + 1);
-    }
-    plan_from_manifest(&body).map_err(|e| format!("{url}: {e}"))
+        .map_err(|e| format!("bad document JSON: {e}"))
 }
 
-/// Pure JSON → plan (no network): only `layers[]` counts, because the config
-/// blob is not something the user watches a progress bar for.
-fn plan_from_manifest(v: &serde_json::Value) -> Result<Plan, String> {
-    let layers = v
-        .get("layers")
-        .and_then(|l| l.as_array())
-        .ok_or_else(|| "manifest has no layers[]".to_string())?;
-    let mut out = Plan::default();
-    for l in layers {
-        let dig = l
-            .get("digest")
-            .and_then(|d| d.as_str())
-            .unwrap_or("")
-            .trim_start_matches("sha256:")
-            .to_string();
-        let size = l.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-        out.layers.push((dig, size));
-        out.total += size;
+/// What a manifest pulls: its config blob and every layer. The config is a
+/// unit the runtime fetches and prints as well, so leaving it out would
+/// under-count the pull.
+fn add_manifest(plan: &mut Plan, v: &serde_json::Value) {
+    if let Some(c) = v.get("config") {
+        let dig = digest_of(c);
+        let size = c.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+        if !dig.is_empty() {
+            plan.push(dig, size);
+        }
     }
-    Ok(out)
+    if let Some(layers) = v.get("layers").and_then(|l| l.as_array()) {
+        for l in layers.iter() {
+            let dig = digest_of(l);
+            let size = l.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+            if !dig.is_empty() {
+                plan.push(dig, size);
+            }
+        }
+    }
+}
+
+fn digest_of(v: &serde_json::Value) -> String {
+    v.get("digest")
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .trim_start_matches("sha256:")
+        .to_string()
 }
 
 /// The manifest that actually gets pulled on this machine, or None when the
@@ -202,12 +283,12 @@ fn pick_sub_manifest(v: &serde_json::Value) -> Option<String> {
         .or_else(|| on("linux", "arm64"))
         .or_else(|| m.iter().find(|e| e.get("platform").is_none()))
         .or_else(|| m.first())?;
-    Some(
-        pick.get("digest")?
-            .as_str()?
-            .trim_start_matches("sha256:")
-            .to_string(),
-    )
+    let d = digest_of(pick);
+    if d.is_empty() {
+        None
+    } else {
+        Some(d)
+    }
 }
 
 #[cfg(test)]
@@ -262,23 +343,42 @@ mod tests {
         assert_eq!(split_ref("zot.byte.art/"), None);
     }
 
+    /// The real thing: zot's index for pi-agent and the linux/amd64 document
+    /// behind it, captured from zot.byte.art (`manifests/<tag>` 200, then
+    /// `manifests/<child>` 404 / `blobs/<child>` 200).
+    const INDEX: &str = include_str!("../fixtures/zot_index_pi-agent.json");
+    const CHILD: &str = include_str!("../fixtures/zot_child_manifest_pi-agent_amd64.json");
+
     #[test]
-    fn manifest_layers_sum_to_the_pull_plan() {
-        let v: serde_json::Value = serde_json::json!({
-            "schemaVersion": 2,
-            "config": {"digest": "sha256:aaaa", "size": 471},
-            "layers": [
-                {"digest": "sha256:acae77c6e1da00000000000000000000000000000000000000000000000000", "size": 1_900},
-                {"digest": "sha256:4f4fb700ef5400000000000000000000000000000000000000000000000000", "size": 101},
-                {"digest": "sha256:5a847a0070130000000000000000000000000000000000000000000000000", "size": 729_998_000}
-            ]
-        });
-        let p = plan_from_manifest(&v).unwrap();
-        assert_eq!(p.layers.len(), 3);
-        // the config blob is not something to watch a bar fill up for
-        assert_eq!(p.total, 1_900 + 101 + 729_998_000);
-        // digests arrive without their algorithm prefix: sbx prints 12 hex
-        assert_eq!(&p.layers[0].0[..12], "acae77c6e1da");
+    fn the_real_zot_documents_plan_the_real_pull() {
+        let doc: serde_json::Value = serde_json::from_str(INDEX).unwrap();
+        let child: serde_json::Value = serde_json::from_str(CHILD).unwrap();
+        let plan = plan_from_docs(&doc, Some(&child));
+        // 2 index children + config + 67 layers, minus the one digest the
+        // manifest lists twice (4f4fb700ef54) and which is fetched once
+        assert_eq!(plan.layers.len(), 2 + 1 + 66, "{:?}", plan.layers.len());
+        assert!(plan.total > 1_500_000_000, "the kit image is ~1.4 GiB, got {}", plan.total);
+        let has = |p: &str| plan.layers.iter().any(|(d, _)| d.starts_with(p));
+        // an index child document…
+        assert!(has("8f0e85e7e561"), "index child missing");
+        // …and layer ids of the kind a live `sbx create` printed
+        for id in ["5a847a007013", "41634c202057", "fbbf36056b16", "4bef6720c412", "775896cc4382"] {
+            assert!(has(id), "{id} missing from the plan");
+        }
+        let dup = plan.layers.iter().filter(|(d, _)| d.starts_with("4f4fb700ef54")).count();
+        assert_eq!(dup, 1, "a blob listed twice is pulled once");
+    }
+
+    #[test]
+    fn a_plain_manifest_plans_itself() {
+        // blackbox/pi-kit: an artifact manifest, no index and no child to
+        // follow — the plan is its config plus its one layer.
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/zot_manifest_pi-kit.json")).unwrap();
+        let plan = plan_from_docs(&doc, None);
+        assert_eq!(plan.layers.len(), 2, "config is a unit the runtime fetches too");
+        assert!(plan.total > 50_000, "{}", plan.total);
+        assert!(plan.layers.iter().any(|(d, _)| d.starts_with("8e2e469aefea")));
     }
 
     #[test]

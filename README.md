@@ -56,9 +56,14 @@ Where the bar's denominator comes from (`Aggregate.source`, shown beside the
 bar as `manifest`): streamed `sbx` output never prints a byte total — it paints
 its own bar only on a terminal and falls back to one line per **finished**
 layer in a pipe — so the totals are read from the **registry manifest**
-(`GET /v2/<repo>/manifests/<tag>`, layer sizes, in parallel with the pull, on
-the image sbx named rather than the kit). That is a number the registry knows,
-not an estimate.
+(`GET /v2/<repo>/manifests/<tag>`, in parallel with the pull, for the image
+sbx named — `pi-agent`, not the kit). Those byte counts are what the pull
+moves, so they are read, not estimated. Two things about this registry are
+load-bearing and captured in `src-tauri/fixtures/zot_*.json`: an index's child
+manifest answers `MANIFEST_UNKNOWN` on `/manifests/<digest>` while serving the
+same bytes on `/blobs/<digest>` (`zot::fetch_doc` falls back), and a layer
+digest can be listed twice (`4f4fb700ef54`) while the blob is fetched once, so
+the plan dedupes it instead of inflating the denominator.
 
 Honesty rule: a percentage needs a real total, and `bytesTotal` is published
 only when it can be trusted. With no manifest (docker.io is unreachable from

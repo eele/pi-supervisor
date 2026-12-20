@@ -229,10 +229,19 @@ positive control against the fork DB.
   `/v2/<repo>/manifests/<tag>` for the image **sbx named** (`PullLog::image_ref`,
   i.e. `pi-agent`, *not* the `pi-kit` ref — a different repo, wrong bytes),
   in a detached thread while the pull is already streaming, and
-  `PullLog::set_plan` prices the rows that printed no size. Never replace that
-  with a guess: `Aggregate.bytes_total` stays 0 and `pct` -1 when the manifest
-  did not answer (docker.io is unreachable on this host), which the UI must
-  draw as the indeterminate stripe. A per-layer row may only show a percentage
+  `PullLog::set_plan` prices the rows that printed no size. Two facts about
+  this registry are load-bearing and locked down by
+  `src-tauri/fixtures/zot_index_pi-agent.json`,
+  `zot_child_manifest_pi-agent_amd64.json` and `zot_manifest_pi-kit.json`:
+  an index's **child** manifest answers `MANIFEST_UNKNOWN` (404) on
+  `/manifests/<digest>` but serves the identical bytes on `/blobs/<digest>`
+  (`zot::fetch_doc` must keep that fallback or the plan comes back empty for
+  exactly the images that get pulled), and a layer digest can appear **twice**
+  in one manifest (`4f4fb700ef54`) while the blob is fetched once, so
+  `Plan::push` dedupes it rather than inflating the denominator. Never replace
+  a real total with a guess: `Aggregate.bytes_total` stays 0 and `pct` -1 when
+  the manifest did not answer (docker.io is unreachable on this host), which
+  the UI must draw as the indeterminate stripe. A per-layer row may only show a percentage
   when `LayerProgress::known` is true; layers that finished with an id the
   manifest does not list are counted in `Aggregate::unresolved` and **named**
   in the summary, never absorbed into the arithmetic. The progress aggregate is
