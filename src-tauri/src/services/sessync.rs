@@ -460,12 +460,23 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
             Err(_) => return,
         }
     }
-    let head_s = String::from_utf8_lossy(&head).to_lowercase();
-    let first_line = head_s.lines().next().unwrap_or("");
+    // Headers are matched case-insensitively, so the header block is folded
+    // once below. The REQUEST LINE is not: the blob path out of it IS the
+    // store key, and pi's session file names carry the `T`/`Z` of an ISO-8601
+    // timestamp. Folding the whole head used to fold every PUT key
+    // (`…T…Z_id.jsonl` → `…t…z_id.jsonl`), so the sandbox that pushed one
+    // session got back a SECOND file for the same session id on its next pull
+    // — a case-sensitive filesystem cannot overwrite a name that differs only
+    // in case, so /resume grew a duplicate, half-length row per synced
+    // session. Keep the original case for the target; fold only the headers.
+    let head_raw = String::from_utf8_lossy(&head).into_owned();
+    let head_s = head_raw.to_lowercase();
+    let first_line = head_raw.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return;
     };
+    let method = method.to_ascii_uppercase();
     // Proxies may forward absolute-form URIs; normalize to path?query.
     let target = match target
         .strip_prefix("http://")
@@ -490,7 +501,7 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
         .unwrap_or(0);
 
     // pi-hub's single auth exception: GET /healthz is auth-free liveness.
-    if method == "get" && target.split_once('?').map_or(target, |(p, _)| p) == "/healthz" {
+    if method == "GET" && target.split_once('?').map_or(target, |(p, _)| p) == "/healthz" {
         return respond(
             &mut br,
             200,
@@ -526,7 +537,7 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
     let path = pct_decode(path_raw);
     // pi-hub routes /v1/sessions/tree FIRST: prefix validation and blob
     // routing below both need the decoded path only.
-    if method == "get" && path == "/v1/sessions/tree" {
+    if method == "GET" && path == "/v1/sessions/tree" {
         let mut prefix = query
             .split('&')
             .find_map(|kv| kv.strip_prefix("prefix="))
@@ -551,8 +562,8 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
         return respond(&mut br, 200, "application/json", body.as_bytes());
     }
 
-    match (method, path.as_str()) {
-        ("get", p) if p.starts_with("/v1/sessions/blob/") => {
+    match (method.as_str(), path.as_str()) {
+        ("GET", p) if p.starts_with("/v1/sessions/blob/") => {
             let rel = match sanitize(&pct_decode_rel(path_raw)) {
                 Some(r) => r,
                 None => {
@@ -566,7 +577,7 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
             };
             send_blob(&mut br, &hub.dir.join(&rel));
         }
-        ("put", p) if p.starts_with("/v1/sessions/blob/") => {
+        ("PUT", p) if p.starts_with("/v1/sessions/blob/") => {
             let rel = match sanitize(&pct_decode_rel(path_raw)) {
                 Some(r) => r,
                 None => {
@@ -586,7 +597,7 @@ fn handle_conn(sock: TcpStream, hub: Arc<Hub>) {
             }
             put_blob(&mut br, &hub, &rel, content_len);
         }
-        ("get", "/") => respond(
+        ("GET", "/") => respond(
             &mut br,
             200,
             "application/json",
@@ -1248,6 +1259,14 @@ fn do_sync(st: &Arc<AppState>, agent: &ureq::Agent, cancel: &Flag) -> Result<Rep
             }
             f.flush().map_err(|e| e.to_string())?;
             drop(f);
+            // The hub's tree advertised the exact size, so fewer bytes is a
+            // body the proxy between here and k3s cut short — not a session.
+            // Renaming it used to land a half file in shared/ that every
+            // sandbox then pulled back faithfully, forever.
+            if n < *size {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("body truncated: {n} of {size} bytes"));
+            }
             replace_file(&tmp, &dest).map_err(|e| e.to_string())?;
             Ok(n)
         })();
@@ -1287,12 +1306,27 @@ fn do_sync(st: &Arc<AppState>, agent: &ureq::Agent, cancel: &Flag) -> Result<Rep
         set_status(st, |s| s.proto_line = format!("PUT {url} ({size} bytes)"));
         let got = (|| -> Result<(), String> {
             let data = fs::read(cfg.dir.join("sandboxes").join(rel)).map_err(|e| e.to_string())?;
-            agent
+            let rsp = agent
                 .put(&url)
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Content-Type", "application/octet-stream")
                 .send_bytes(&data)
                 .map_err(|e| format!("{e}"))?;
+            // A 2xx alone is not enough: a hub that renames a short body into
+            // place answers 200, and recording THAT as pushed is exactly how a
+            // session stayed permanently half upstream. Both hub
+            // implementations answer {"ok":true,"size":N}; a hub that says it
+            // stored something else is retried on the next pass.
+            let mut body = String::new();
+            let mut rdr = rsp.into_reader();
+            let _ = rdr.read_to_string(&mut body);
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                if let Some(stored) = v.get("size").and_then(|s| s.as_u64()) {
+                    if stored != *size {
+                        return Err(format!("hub stored {stored} of {size} bytes"));
+                    }
+                }
+            }
             Ok(())
         })();
         done_files += 1;
@@ -2045,6 +2079,77 @@ mod tests {
         assert_eq!(code, 408, "response: {body}");
         assert!(body.contains("stalled"), "{body}");
         assert!(!body.contains("body truncated"), "{body}");
+        h.stop.set(false);
+        let _ = fs::remove_dir_all(&h.dir);
+    }
+
+    /// The duplicate-session bug, pinned. pi names a session file
+    /// `<date>T<time>Z_<uuid>.jsonl`; folding the whole request head folded the
+    /// store key with it, so the sandbox that pushed one session pulled back a
+    /// SECOND file for the same session id — a case-sensitive filesystem cannot
+    /// overwrite a name that differs only in case. That is the extra,
+    /// half-length row in /resume, and it only ever showed on the two-tier
+    /// chain because the k3s hub never folded anything.
+    #[test]
+    fn hub_keeps_the_case_of_a_blob_path() {
+        let h = HubTest::start("casefold", 64 * 1024 * 1024, Duration::from_secs(5));
+        let rel = "sandboxes/test/2026-12-29T14-33-39-485Z_01A2c238.jsonl";
+        let (code, body) = put(
+            &h,
+            rel,
+            "hub-test-token",
+            9,
+            PutKind::Full {
+                chunk: 3,
+                gap: Duration::from_millis(0),
+            },
+        );
+        assert_eq!(code, 200, "response: {body}");
+        assert!(body.contains(rel), "hub echoed a folded key: {body}");
+        assert!(h.blob(rel).is_file(), "blob did not land under its own name");
+        let folded = rel.replace("T14", "t14").replace("Z_01A", "z_01a");
+        // Not `!h.blob(&folded).exists()`: this test runs on the build host too,
+        // and NTFS is case-SENSITIVE-PRESERVING but case-INSENSITIVE, so the
+        // folded path "exists" there by resolving to the same file. That is
+        // precisely how the bug stayed invisible on the hub machine while it
+        // duplicated sessions in the case-sensitive sandbox. Compare the names
+        // the store actually wrote instead.
+        let listed = |dir: &std::path::Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let landed = listed(&h.blob(rel).parent().unwrap().to_path_buf());
+        let tail = |k: &str| -> String { k.rsplit('/').next().unwrap_or(k).to_string() };
+        assert!(
+            landed.iter().any(|n| *n == tail(rel)),
+            "store holds {landed:?}, not {rel}"
+        );
+        assert!(
+            !landed.iter().any(|n| *n == tail(&folded)),
+            "hub case-folded the key to {folded}"
+        );
+        // The merge lands it in shared/ under the same spelling (the merge keys
+        // on the basename, which is the globally unique session id), and the
+        // very same name must be readable back — that is the pull path.
+        assert!(
+            h.blob(&format!("shared/{}", tail(rel))).is_file(),
+            "merged copy is not under the original spelling"
+        );
+        let mut s = TcpStream::connect(h.addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "GET /v1/sessions/blob/{rel} HTTP/1.1\r\nHost: hub\r\nAuthorization: Bearer hub-test-token\r\nConnection: close\r\n\r\n"
+        )
+        .expect("head");
+        let mut got = String::new();
+        let _ = s.read_to_string(&mut got);
+        assert!(got.starts_with("HTTP/1.1 200"), "GET of the mixed-case key: {got}");
         h.stop.set(false);
         let _ = fs::remove_dir_all(&h.dir);
     }
