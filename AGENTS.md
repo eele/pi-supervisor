@@ -187,6 +187,31 @@ positive control against the fork DB.
 | `FORK_CDP` / `FORK_GATEWAY` / `LIVE_GATEWAY` | `http://169.254.1.1:9224` / `:37099` / `:37022` | spec inputs |
 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` | unset | only ever set for a fork run, together with `-PublicCdp` |
 
+## Building the release exe (the `custom-protocol` trap)
+
+`cargo build --release` **without `--features custom-protocol`** compiles,
+links, exits 0 and launches — with no embedded frontend. The webview then
+navigates to `build.devUrl` and the window says *"localhost refused to connect"*,
+which looks exactly like a broken app rather than a missing build flag. Hit for
+real on 2026-12-31: the broken exe contained **0** `assets/index-*.js` keys, the
+installed working exe and a rebuild with the feature each contained their own
+two. Build the canonical way (`npm run tauri:build` — the Tauri CLI adds the
+feature) or pass it explicitly; `src-tauri/build.rs` now prints a
+`cargo:warning` when the release profile is missing it (a warning, never an
+error, so `cargo test --release` keeps working). Do not trust the exit code —
+check the artifact, which is one command:
+
+```powershell
+# 2 = frontend embedded, 0 = this exe will show "localhost refused"
+([regex]::Matches([Text.Encoding]::ASCII.GetString(
+  [IO.File]::ReadAllBytes("C:\Users\ele\Tea\pi-supervisor\src-tauri\target\release\pi-supervisor.exe")),
+  'assets[/\\]index-[A-Za-z0-9_-]{8}\.(js|css)')).Count
+```
+
+Use absolute paths in `[IO.File]` calls: .NET resolves relative paths against
+the *process* directory, not PowerShell's `Set-Location`, and silently reads
+nothing (this produced a false `len=0` during the same debug session).
+
 ## Post-run verification (do all of these, quote the output)
 
 1. `Get-CimInstance Win32_Process -Filter "Name='pi-supervisor.exe'"` → the
