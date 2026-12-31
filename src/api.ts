@@ -7,6 +7,8 @@ import type {
   LayerProgress,
   RecreateLast,
   RecreateState,
+  TermChunk,
+  TermSnapshot,
   SandboxInfo,
   ServiceId,
   ServiceInfo,
@@ -43,6 +45,8 @@ export interface RecreateMock {
    * bar back in the indeterminate shape: no totals, no percentage. */
   plan?: boolean;
   last: RecreateLast | null;
+  /** false = the synthesized layer bars instead of the terminal pane */
+  terminal?: boolean;
 }
 
 interface MockState {
@@ -146,7 +150,15 @@ const MOCK: MockState = {
       { name: "socket_20261024.221503.102", live: false },
     ],
   },
-  recreate: { active: false, tick: 0, error: null, cancelled: false, layers: "none", last: null },
+  recreate: {
+    active: false,
+    tick: 0,
+    error: null,
+    cancelled: false,
+    layers: "none",
+    last: null,
+    terminal: true,
+  },
   autostart: true,
   legacyDisabled: [],
   psops: mkPsOps(),
@@ -260,6 +272,9 @@ export async function getSandbox(): Promise<SandboxInfo> {
 export async function recreateSandbox(): Promise<void> {
   if (isTauri()) return invoke("recreate_sandbox");
   if (MOCK.recreate.active) throw new Error("recreate already running");
+  // A new run means a new terminal buffer (the real ring bumps its epoch).
+  MOCK_TERM.epoch += 1;
+  MOCK_TERM.chunks = [];
   MOCK.recreate = {
     active: true,
     tick: 0,
@@ -439,6 +454,89 @@ const MOCK_RUN_LOG = [
   ...MOCK_SBX_LAYER_LINES,
 ];
 
+/**
+ * Scripted stand-in for the `run -d` pseudoconsole, in the grammar the real
+ * capture has (`src-tauri/fixtures/sbx-run-d-pty.raw`): CRLF section headers,
+ * `\r` spinner repaints on one line, ANSI colours, and the sandbox id last.
+ * The mock exists so the terminal pane is testable without a host sandbox.
+ */
+const MOCK_TERM_SCRIPT: string[] = [
+  "\u001b[90m── RESOLVE SETUP\u001b[0m\r\n",
+  "   resolving configuration…\r\n",
+  "     kit        zot.byte.art/blackbox/pi-kit:20261220.145304.319\r\n",
+  "   \u001b[32m✓\u001b[0m configuration resolved\r\n",
+  "\u001b[90m── PREPARE IMAGE\u001b[0m\r\n",
+  "   → pull zot.byte.art/blackbox/pi-agent:20261220.145304.319\r\n",
+  "   ⠙ pulling image…\r",
+  "   ⠹ pulling image…\r",
+  "   ⠸ pulling image…\r",
+  "   ⠼ pulling image…\r",
+  "   \u001b[32m✓\u001b[0m image ready\r\n",
+  "\u001b[90m── CREATE SANDBOX\u001b[0m\r\n",
+  "   \u001b[32m✓\u001b[0m Created sandbox pi-ai\r\n",
+  "Starting pi-agent agent in sandbox 'pi-ai'...\r\n",
+  "0d4e5f6a-1b2c-4d3e-9f8a-7b6c5d4e3f2a\r\n",
+];
+
+const MOCK_TERM = {
+  epoch: 0,
+  chunks: [] as TermChunk[],
+  cols: 120,
+  rows: 30,
+};
+
+/** Reveal frames in step with the recreate mock's own tick. */
+function mockTerminal(since: number): TermSnapshot {
+  const m = MOCK.recreate;
+  if (!m.active && !m.last && MOCK_TERM.chunks.length === 0) {
+    return {
+      epoch: MOCK_TERM.epoch,
+      seq: 0,
+      droppedBytes: 0,
+      cols: MOCK_TERM.cols,
+      rows: MOCK_TERM.rows,
+      chunks: [],
+      open: false,
+    };
+  }
+  const revealed = m.active
+    ? Math.max(0, Math.min(MOCK_TERM_SCRIPT.length, m.tick - 2))
+    : MOCK_TERM_SCRIPT.length;
+  while (MOCK_TERM.chunks.length < revealed) {
+    MOCK_TERM.chunks.push({
+      seq: MOCK_TERM.chunks.length + 1,
+      text: MOCK_TERM_SCRIPT[MOCK_TERM.chunks.length],
+    });
+  }
+  const chunks = MOCK_TERM.chunks.filter((c) => c.seq > since);
+  return {
+    epoch: MOCK_TERM.epoch,
+    seq: MOCK_TERM.chunks.length,
+    droppedBytes: 0,
+    cols: MOCK_TERM.cols,
+    rows: MOCK_TERM.rows,
+    chunks,
+    // open while the run is going; closed (buffer still readable) after
+    open: m.active,
+  };
+}
+
+/** Terminal frames of the `run -d` step after the pane's cursor `since`. */
+export async function getRecreateTerminal(since: number): Promise<TermSnapshot> {
+  if (isTauri()) return invoke<TermSnapshot>("get_recreate_terminal", { since });
+  return mockTerminal(since);
+}
+
+/** Report the grid xterm laid out so the pseudoconsole wraps to it. */
+export async function resizeRecreateTerminal(
+  cols: number,
+  rows: number,
+): Promise<void> {
+  if (isTauri()) return invoke("resize_recreate_terminal", { cols, rows });
+  MOCK_TERM.cols = cols;
+  MOCK_TERM.rows = rows;
+}
+
 export async function getRecreateState(): Promise<RecreateState> {
   if (isTauri()) return invoke<RecreateState>("get_recreate_state");
   const m = MOCK.recreate;
@@ -519,6 +617,7 @@ export async function getRecreateState(): Promise<RecreateState> {
     };
   });
   return {
+    terminal: m.terminal !== false,
     active: m.active,
     startedAtMs: m.tick > 0 ? MOCK_T0 : 0,
     steps,

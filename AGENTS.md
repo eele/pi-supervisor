@@ -269,6 +269,37 @@ positive control against the fork DB.
   vertical scrolling (`overflow-y:auto`) — `.tab-content` is `overflow:hidden`,
   so a tall card the panel does not scroll is not "clipped", it is
   unreachable (a 380 px window hid the Recreate button completely).
+- **The `run -d` step renders through a real pseudoconsole, not parsed text**
+  (`config.recreate.terminal`, default `true`; `src-tauri/src/pty.rs` +
+  `src/components/TerminalPane.svelte`). The reason is measured, not
+  aesthetic: `sbx run -d` under a pipe emits **0 ESC and 0 CR in 2584 bytes** —
+  Bubble Tea disables its whole renderer off a TTY, so the spinner, the
+  in-place progress bar and the coloured summary are unrecoverable from pipes
+  no matter how the reader is written. ConPTY (`windows` crate 0.58
+  `CreatePseudoConsole`, no new third-party dependency) is what makes sbx print
+  that show; the captured bytes live in
+  `src-tauri/fixtures/sbx-run-d-pty.raw` and the test
+  `real_conpty_captures_settle_to_the_lines_a_human_saw`. Two traps cost a
+  full debug cycle each: `UpdateProcThreadAttribute` must be handed the HPCON
+  **value** (`hpc.0 as *const c_void`), not `&hpc` — with the pointer it
+  succeeds, the child runs 13 s, exits 0 and writes zero bytes to the UI; and
+  the child's **stdin write handle must stay open for the child's whole
+  lifetime** (never written, never closed) — closing it hands Bubble Tea an EOF
+  at startup and the process self-tears-down in ~1 s with
+  `STATUS_CONTROL_C_EXIT` and 113 bytes of enter/leave sequences. Both backends
+  feed the same `on_line` callback, so `PullLog`, the manifest-priced
+  aggregate and the `run_timeout_secs` watchdog are unchanged; the pty path
+  merely also tees raw frames into `state::TermRing` (per-recreate epoch,
+  capped at `MAX_TERM_BYTES`), which `get_recreate_terminal(since)` replays
+  from byte 0 so re-expanding a folded timeline loses nothing. Raw frames go to
+  the ring, **settled** lines go to `RecreateStep::log`: `LineSettler` applies
+  CR-overwrite semantics (8 spinner repaints → 1 line) precisely so the
+  terminal cannot crowd the tail out of `MAX_STEP_LOG`. The pane is an output
+  surface only — `disableStdin`, no data listener, and stdin is never written —
+  because a keystroke into a detached setup run has nothing to answer it; the
+  e2e assertion "keystrokes cannot reach the command" is the lock. The mock
+  exposes the other backend with `__mock.setRecreate({ terminal: false })`, so
+  the synthesized-bar tests keep their meaning; default `true` is what ships.
 - Sandbox state must always come from `sbx list` / `sbx inspect`, never from
   `docker ps --filter name=pi-` — the sandbox-chip assertion in `fork.spec.ts`
   is there to keep that from regressing.

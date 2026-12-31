@@ -65,6 +65,9 @@
     sessions: [],
   });
   let recreate = $state<RecreateState>({
+    // The backend's `get_recreate_state` is the authority; until the first
+    // poll lands nothing is rendered, so this value is only a placeholder.
+    terminal: false,
     active: false,
     startedAtMs: 0,
     steps: [],
@@ -494,6 +497,7 @@
       // Prime the timeline immediately (real frames arrive on the 400 ms poll).
       const t0 = Date.now();
       recreate = {
+        terminal: recreate.terminal,
         active: true,
         startedAtMs: t0,
         steps: RECREATE_STEP_LABELS.map((label, i) => ({

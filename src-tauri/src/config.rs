@@ -176,6 +176,14 @@ impl Default for SessyncLast {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default, rename_all = "snake_case")]
 pub struct RecreateConfig {
+    /// Render the `sbx run -d` step as a real terminal (ConPTY + xterm.js)
+    /// instead of the synthesized layer bars.
+    ///
+    /// Measured on the host: piped, sbx prints plain lines (0 ESC / 0 CR);
+    /// on a console it paints its own spinner, progress bar and summary box.
+    /// This switch picks which of the two the card shows. Set false to go back
+    /// to the aggregated bars (also what the other steps always used).
+    pub terminal: bool,
     /// Wall-clock cap of the `sbx run -d` step, in seconds. 0 (default) =
     /// NO cap: a cold pull of a big kit legitimately takes tens of minutes,
     /// and an arbitrary timer turning that into a failed recreate is worse
@@ -188,6 +196,7 @@ pub struct RecreateConfig {
 impl Default for RecreateConfig {
     fn default() -> Self {
         Self {
+            terminal: true,
             run_timeout_secs: 0,
             last: None,
         }

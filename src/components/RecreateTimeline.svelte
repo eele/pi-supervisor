@@ -1,5 +1,10 @@
 <script lang="ts">
-  import type { RecreateState, LayerProgress } from "../types";
+  import type { RecreateState, LayerProgress, TermSnapshot } from "../types";
+  import TerminalPane from "./TerminalPane.svelte";
+  import {
+    getRecreateTerminal,
+    resizeRecreateTerminal,
+  } from "../api";
 
   /**
    * Vertical recreate timeline: one node per backend step, live duration,
@@ -16,6 +21,9 @@
     onCopyDiagnostics: () => void;
     busyStop?: boolean;
     busyCopy?: boolean;
+    /** overridable for tests; defaults to the api layer (real or mock) */
+    fetchTerm?: (since: number) => Promise<TermSnapshot>;
+    resizeTerm?: (cols: number, rows: number) => Promise<void>;
   }
 
   let {
@@ -24,7 +32,17 @@
     onCopyDiagnostics,
     busyStop = false,
     busyCopy = false,
+    fetchTerm = getRecreateTerminal,
+    resizeTerm = resizeRecreateTerminal,
   }: Props = $props();
+
+  /**
+   * Index of the `sbx run -d` step (rm, resolve, run, wait, push). It is the
+   * only step that gets the terminal: it is the one command whose output is a
+   * live show rather than a line per action, and running it on a pseudoconsole
+   * is what makes sbx print that show at all.
+   */
+  const RUN_STEP = 2;
 
   /**
    * The timeline is the tallest thing in the tab and it stays on screen after
@@ -284,6 +302,13 @@
             <div class="tl-detail" data-testid="step-detail-{i}">{s.detail}</div>
           {/if}
 
+          {#if rec.terminal && i === RUN_STEP}
+            <!-- The command's own rendering replaces the synthesized bars for
+                 this step: sbx paints its sections, spinner and summary in
+                 colour, and xterm is the only thing here that renders `\r`
+                 repaints faithfully. No input is wired (see TerminalPane). -->
+            <TerminalPane {fetchTerm} {resizeTerm} active={rec.active} />
+          {:else}
           {#if s.progress}
             <!-- THE progress UI: one bar for the whole pull, size and layer
                  count beside it, exactly the shape `sbx` paints on a
@@ -385,8 +410,9 @@
               </div>
             {/if}
           {/if}
+          {/if}
 
-          {#if s.log.length > 0}
+          {#if s.log.length > 0 && !(rec.terminal && i === RUN_STEP)}
             <!-- Scrollable by design: when the window is too short the pane
                  gets its own scrollbar instead of pushing the card open.
                  use:followLog keeps the newest line in view, which is the

@@ -1,0 +1,18 @@
+[?9001h[?1004h[?25l[2J[m[90m[H── RESOLVE SETUP
+]0;C:\Users\ele\AppData\Local\DockerSandboxes\bin\sbx.exe[?25h[m   [90mresolving configuration…[m
+     [90msandbox    [mpi-su-term-probe5
+     [90magent      [mpi-agent
+     [90mkit        [34mzot.byte.art/blackbox/pi-kit:20261231.140637.070[m
+     [90mworkspace  [mC:\Users\ele\Tea [90m→ [m/c/Users/ele/Tea [90m(rw)[m
+     [90mimage      [mzot.byte.art/blackbox/pi-agent:20261231.140637.070
+     [90mcpu        [m8
+     [90mmemory     [m12.0 GiB
+   [32m✓ [90mconfiguration resolved
+── PREPARE IMAGE[m
+   [90m→ pull [34mzot.byte.art/blackbox/pi-agent:20261231.140637.070[?25l[m
+   [35m⠙ [90mfinalizing image…[K[98C[m   [35m⠹ [90mfinalizing image…[K[98C[m   [35m⠸ [90mfinalizing image…[K[98C[m   [35m⠼ [90mfinalizing image…[K[98C[m   [35m⠴ [90mfinalizing image…[K[98C[m   [35m⠦ [90mfinalizing image…[K[98C[m   [35m⠧ [90mfinalizing image…[K[98C[m   [35m⠇ [90mfinalizing image…[K[98C[m   [32m✓ [90mimage ready[K
+[?25h[m[90m── CREATE SANDBOX
+[?25l[m   [32m✓ [90mCreated sandbox [mpi-su-term-probe5[17;1H[?25hStarting pi-agent agent in sandbox 'pi-su-term-probe5'...
+Workspace: C:\Users\ele\Tea
+6b29c7c9-a3bc-4a54-ab72-51c2c736b354
+[?9001l[?1004l

@@ -11,8 +11,12 @@ use crate::{config, supervisor, util};
 fn snapshot_recreate(st: &AppState) -> RecreateState {
     let r = st.recreate.lock().unwrap();
     // Lock order recreate → cfg, the same order sandbox.rs uses.
-    let last = st.cfg.lock().unwrap().recreate.last.clone();
+    let cfg = st.cfg.lock().unwrap();
+    let last = cfg.recreate.last.clone();
+    let terminal = cfg.recreate.terminal;
+    drop(cfg);
     RecreateState {
+        terminal,
         active: r.active,
         started_at_ms: r.started_at_ms,
         steps: r.steps.clone(),
@@ -87,6 +91,34 @@ pub fn recreate_sandbox(st: tauri::State<'_, Arc<AppState>>) -> Result<(), Strin
 #[tauri::command]
 pub fn get_recreate_state(st: tauri::State<'_, Arc<AppState>>) -> RecreateState {
     snapshot_recreate(&st)
+}
+
+/// Terminal frames of the recreate `sbx run -d` step after the pane's cursor
+/// `since` (an xterm seq cursor). Polled by the pane while a recreate runs;
+/// `open` tells it when to stop polling without dropping the buffer.
+#[tauri::command]
+pub fn get_recreate_terminal(
+    since: u64,
+    st: tauri::State<'_, Arc<AppState>>,
+) -> crate::state::TermSnapshot {
+    let size = st.recreate_term_size.get();
+    st.recreate_term.lock().unwrap().since(since, size.0, size.1)
+}
+
+/// The pane's fit addon reports the character grid it actually laid out; the
+/// pseudoconsole is resized so sbx wraps to what is on screen (a 80-column
+/// assumption would otherwise truncate the summary box).
+#[tauri::command]
+pub fn resize_recreate_terminal(
+    cols: u16,
+    rows: u16,
+    st: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if !st.recreate_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("no recreate is running".into());
+    }
+    st.recreate_term_size.set(cols, rows);
+    Ok(())
 }
 
 /// Stop button. Sets the cancel flag; the recreate worker notices between

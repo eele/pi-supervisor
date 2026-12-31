@@ -207,16 +207,24 @@ fn spawn_plan_query(
 /// `zot::image_plan`) as soon as sbx names the image, because streamed sbx
 /// output never prints a byte total: without the manifest the bar has no
 /// denominator and stays a stripe.
+///
+/// `terminal` picks the backend: a pseudoconsole (raw stream tee'd to the
+/// terminal ring, sbx's own TTY renderer) or the plain pipe the bars were
+/// built from. Both paths feed the SAME `on_line`, so `PullLog`, the allowlist
+/// self-heal and the log tail behave identically either way.
 fn stream_run(
     args: &[&str],
     cancel: &util::Flag,
     track: &Track,
     i: usize,
     pl: &mut PullLog,
+    terminal: bool,
 ) -> Result<util::Streamed, String> {
     let mut plan_rx: Option<std::sync::mpsc::Receiver<Result<crate::zot::Plan, String>>> = None;
     let mut plan_asked = false;
-    util::sbx_stream(args, Some(cancel), &mut |l| {
+    let mut settled: Vec<String> = Vec::new();
+    // Borrowed, not moved: the caller reads `settled` back once the stream ends.
+    let mut on_line = |l: &str| {
         if let Some(rx) = &plan_rx {
             if let Ok(res) = rx.try_recv() {
                 plan_rx = None;
@@ -245,6 +253,38 @@ fn stream_run(
         }
         track.line(i, l);
         track.pull(i, pl);
+        settled.push(l.to_string());
+    };
+
+    if !terminal {
+        return util::sbx_stream(args, Some(cancel), &mut on_line);
+    }
+
+    // ConPTY path: sbx sees a console and paints its real UI. argv[0] is the
+    // program, which util::sbx_stream resolves for us on the pipe path.
+    let mut argv: Vec<String> = vec!["sbx".to_string()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    let size = track.st.recreate_term_size.clone();
+    let streamed = crate::pty::stream(
+        &argv,
+        Some(cancel),
+        &size,
+        &mut on_line,
+        // Raw frames go straight to the ring the terminal pane polls; `log`
+        // only ever sees the settled lines `on_line` already produced.
+        &mut |chunk| {
+            let _ = track.st.recreate_term.lock().unwrap().push(chunk);
+        },
+    )?;
+    if settled.len() > util::TAIL_LINES {
+        settled.drain(..settled.len() - util::TAIL_LINES);
+    }
+    let ok = streamed.code == Some(0) && !streamed.cancelled;
+    Ok(util::Streamed {
+        code: streamed.code.map(|c| c as i32),
+        cancelled: streamed.cancelled,
+        ok,
+        tail: settled,
     })
 }
 
@@ -307,6 +347,9 @@ fn run_recreate(st: &Arc<AppState>) {
             })
             .collect();
     }
+    // Fresh terminal ring for this run: the pane clears on the new epoch and
+    // must not show the previous attempt's frames.
+    st.recreate_term.lock().unwrap().begin();
     let track = Track { st: st.clone() };
     let flow = recreate_flow(st, &cfg, &track);
 
@@ -341,6 +384,9 @@ fn run_recreate(st: &Arc<AppState>) {
         d.cancelled = r.cancelled;
     }
     st.recreate.lock().unwrap().active = false;
+    // The stream is finished, but the buffered frames stay readable: a failed
+    // run's terminal output is the thing the user most needs to scroll back.
+    st.recreate_term.lock().unwrap().close();
     persist_last(
         st,
         RecreateLast {
@@ -457,7 +503,10 @@ fn recreate_flow(st: &Arc<AppState>, cfg: &AppConfig, track: &Track) -> Flow {
             timed_out.clone(),
         );
     }
-    let mut run = stream_run(&run_args, &cancel, track, 2, &mut pl);
+    // One switch decides the whole step's rendering: the terminal shows sbx's
+    // own TTY output, the bars are the old synthesized view.
+    let use_term = cfg.recreate.terminal;
+    let mut run = stream_run(&run_args, &cancel, track, 2, &mut pl, use_term);
     finished.set(true);
     layers = layer_note(&pl);
 
@@ -470,7 +519,7 @@ fn recreate_flow(st: &Arc<AppState>, cfg: &AppConfig, track: &Track) -> Flow {
             eprintln!("[sandbox] kit source not allowlisted — updating kit.allowedSources");
             track.line(2, "→ kit source not allowlisted; adding it and retrying");
             match ensure_kit_allowed(&cfg.zot_repo) {
-                Ok(()) => run = stream_run(&run_args, &cancel, track, 2, &mut pl),
+                Ok(()) => run = stream_run(&run_args, &cancel, track, 2, &mut pl, use_term),
                 Err(e) => {
                     track.error(2, elapsed_ms(t), &format!("allowlist fix failed: {e}"));
                     return Flow::Failed { step: 2, msg: e, to_kit: kit.clone(), layers };

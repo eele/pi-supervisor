@@ -35,4 +35,8 @@ windows = { version = "0.58", features = [
     "Win32_System_DataExchange",
     "Win32_System_Registry",
     "Win32_Security",
+    # recreate terminal (B1): pseudoconsole for the `sbx run -d` step
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
 ] }

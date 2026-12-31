@@ -100,6 +100,11 @@ export interface RecreateLast {
 }
 
 export interface RecreateState {
+  /**
+   * `run -d` renders as a real terminal (ConPTY + xterm.js) instead of the
+   * synthesized layer bars. Mirrors `recreate.terminal` in config.json.
+   */
+  terminal: boolean;
   active: boolean;
   /** epoch ms when this run started (0 = idle) — drives the ticking header */
   startedAtMs: number;
@@ -109,6 +114,29 @@ export interface RecreateState {
   cancelled: boolean;
   /** persisted result of the last recreate — survives a restart */
   last: RecreateLast | null;
+}
+
+/** One delivered slice of the `run -d` pseudoconsole stream. */
+export interface TermChunk {
+  /** monotonic within one recreate run; the pane's read cursor */
+  seq: number;
+  text: string;
+}
+
+/** Answer of `get_recreate_terminal`. */
+export interface TermSnapshot {
+  /** bumped when a new recreate starts: the pane clears itself on change */
+  epoch: number;
+  /** highest seq currently buffered */
+  seq: number;
+  /** bytes evicted from the front of the ring buffer */
+  droppedBytes: number;
+  /** the grid the pseudoconsole currently has */
+  cols: number;
+  rows: number;
+  chunks: TermChunk[];
+  /** the stream is still being written */
+  open: boolean;
 }
 
 export interface SessionRow {

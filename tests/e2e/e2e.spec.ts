@@ -349,7 +349,13 @@ async function startRecreate(page: import("@playwright/test").Page) {
 test("timeline draws per-layer rows with real percentages", async ({ page }) => {
   await startRecreate(page);
   await page.evaluate(() =>
-    (window as any).__mock.setRecreate({ active: true, tick: 14, layers: "docker" })
+    (window as any).__mock.setRecreate({
+      active: true,
+      tick: 14,
+      layers: "docker",
+      // bars mode: this step is the terminal pane when recreate.terminal is on
+      terminal: false,
+    })
   );
   const layers = page.locator('[data-testid="step-layers-2"]');
   await expect(layers).toBeVisible({ timeout: 5000 });
@@ -367,7 +373,13 @@ test("unknown totals fall back to an indeterminate bar, not a fake percent", asy
 }) => {
   await startRecreate(page);
   await page.evaluate(() =>
-    (window as any).__mock.setRecreate({ active: true, tick: 14, layers: "none" })
+    (window as any).__mock.setRecreate({
+      active: true,
+      tick: 14,
+      layers: "none",
+      // bars mode: this step is the terminal pane when recreate.terminal is on
+      terminal: false,
+    })
   );
   // No layer table at all when the stream never declared layer rows.
   await expect(page.locator('[data-testid="step-layers-2"]')).toHaveCount(0);
@@ -480,7 +492,14 @@ test("the header clock keeps ticking while a step is still running", async ({
 test("the log pane follows the newest frame as they arrive", async ({ page }) => {
   await startRecreate(page);
   await page.evaluate(() =>
-    (window as any).__mock.setRecreate({ active: true, tick: 12, layers: "sbx", hold: true })
+    (window as any).__mock.setRecreate({
+      active: true,
+      tick: 12,
+      layers: "sbx",
+      hold: true,
+      // bars mode: the log pane this test follows only exists without a terminal
+      terminal: false,
+    })
   );
   const log = page.locator('[data-testid="step-log-2"]');
   await expect(log).toBeVisible({ timeout: 5000 });
@@ -488,7 +507,14 @@ test("the log pane follows the newest frame as they arrive", async ({ page }) =>
     log.evaluate((n) => n.scrollHeight - n.clientHeight - n.scrollTop);
   // overflow the pane, then expect the pane to be sitting at the bottom
   await page.evaluate(() =>
-    (window as any).__mock.setRecreate({ active: true, tick: 40, layers: "sbx", hold: true })
+    (window as any).__mock.setRecreate({
+      active: true,
+      tick: 40,
+      layers: "sbx",
+      hold: true,
+      // bars mode: this step is the terminal pane when recreate.terminal is on
+      terminal: false,
+    })
   );
   await expect
     .poll(gap, { timeout: 5000, message: "log pane must stay pinned to the tail" })
@@ -511,6 +537,8 @@ test("sbx completion rows show their size but never an invented percentage", asy
       layers: "sbx",
       plan: false,
       hold: true,
+      // bars mode: this step is the terminal pane when recreate.terminal is on
+      terminal: false,
     })
   );
   const rows = page.locator('[data-testid="step-layers-2"]');
@@ -548,6 +576,8 @@ test("the aggregate bar shows size and layer count from the registry manifest", 
       layers: "sbx",
       plan: true,
       hold: true,
+      // bars mode: this step is the terminal pane when recreate.terminal is on
+      terminal: false,
     })
   );
   const meta = page.locator('[data-testid="agg-meta-2"]');
@@ -599,7 +629,14 @@ test("the sandbox tab scrolls: a short window cannot cut the timeline off", asyn
   await page.evaluate(() =>
     // tick 12 stays under the mock's finish threshold (steps + 12): a run that
     // had already finished would fold, and a folded timeline cannot scroll.
-    (window as any).__mock.setRecreate({ active: true, tick: 12, layers: "sbx", hold: true })
+    (window as any).__mock.setRecreate({
+      active: true,
+      tick: 12,
+      layers: "sbx",
+      hold: true,
+      // bars mode: the scroll target of this test is the layer table
+      terminal: false,
+    })
   );
   await expect(page.locator('[data-testid="ticker-step-2"]')).toBeVisible({ timeout: 5000 });
   const panel = page.locator('.tab-panel[aria-label="Sandbox"]');
@@ -641,4 +678,101 @@ test("focusing a control inside a tab cannot slide the track out of the card", a
     return Math.round(Math.abs(p.x - c.x));
   });
   expect(shift).toBeLessThan(2);
+});
+
+// ---------------------------------------------------------------------------
+// the `run -d` pseudoconsole (recreate.terminal = true, the shipping default)
+// ---------------------------------------------------------------------------
+
+async function startTerminalRecreate(page: import("@playwright/test").Page) {
+  await startRecreate(page);
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({ active: true, tick: 14, layers: "docker" })
+  );
+}
+
+test("run -d renders a terminal, not synthesized bars", async ({ page }) => {
+  await startTerminalRecreate(page);
+  const term = page.locator('[data-testid="recreate-terminal"]');
+  await expect(term).toBeVisible({ timeout: 8000 });
+  // the bars are gone for this step — one representation, not two
+  await expect(page.locator('[data-testid="agg-bar-2"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="step-layers-2"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="step-log-2"]')).toHaveCount(0);
+  // other steps keep their normal shape
+  await expect(page.locator('[data-testid="step-log-1"]')).toHaveCount(0);
+});
+
+test("the terminal paints the command's own coloured sections", async ({ page }) => {
+  await startTerminalRecreate(page);
+  // xterm renders into a canvas-free DOM grid; text content is queryable
+  await expect(page.locator('[data-testid="recreate-terminal"]')).toContainText(
+    "RESOLVE SETUP",
+    { timeout: 8000 }
+  );
+  await expect(page.locator('[data-testid="recreate-terminal"]')).toContainText(
+    "image ready"
+  );
+  await expect(page.locator('[data-testid="recreate-terminal"]')).toContainText(
+    "Created sandbox pi-ai"
+  );
+  // colours survived the wire: xterm emits its own class/attribute per SGR run
+  await expect
+    .poll(async () =>
+      page.locator('[data-testid="recreate-terminal"] .xterm-underline, [data-testid="recreate-terminal"] .xterm-bold, [data-testid="recreate-terminal"] .xterm-fg-2, [data-testid="recreate-terminal"] [style*="rgb"]').count()
+    , { timeout: 8000 })
+    .toBeGreaterThan(0);
+});
+
+test("a repaint line collapses to the last thing the user would have seen", async ({ page }) => {
+  await startTerminalRecreate(page);
+  await expect(page.locator('[data-testid="recreate-terminal"]')).toContainText(
+    "image ready",
+    { timeout: 8000 }
+  );
+  // The mock script repaints "pulling image…" with four spinner frames. On a
+  // terminal each `\r` overwrite lands on the SAME row, so the string appears
+  // at most once in the rendered rows — never as four stacked lines.
+  const rows = await page
+    .locator('[data-testid="recreate-terminal"] .xterm-rows > div')
+    .allInnerTexts();
+  const painted = rows.filter((t) => t.includes("pulling image"));
+  expect(painted.length).toBeLessThanOrEqual(1);
+});
+
+test("the terminal is an output surface: keystrokes cannot reach the command", async ({
+  page,
+}) => {
+  await startTerminalRecreate(page);
+  const term = page.locator('[data-testid="recreate-terminal"]');
+  await expect(term).toContainText("RESOLVE SETUP", { timeout: 8000 });
+  await term.click();
+  await page.keyboard.type("rm -rf /\n");
+  // disableStdin: nothing is echoed and no extra frame is sent
+  await expect(term).not.toContainText("rm -rf");
+});
+
+test("after the run ends the terminal stays readable for the diagnosis", async ({
+  page,
+}) => {
+  await startTerminalRecreate(page);
+  const term = page.locator('[data-testid="recreate-terminal"]');
+  await expect(term).toContainText("RESOLVE SETUP", { timeout: 8000 });
+  // let the mock reach its finished frame: the timeline folds (by design), so
+  // the terminal is off screen — but the buffer it replays must survive.
+  await page.evaluate(() =>
+    (window as any).__mock.setRecreate({ active: true, tick: 90, layers: "docker" })
+  );
+  await expect(page.locator('[data-testid="step-ticker"]')).toContainText(
+    "recreate finished",
+    { timeout: 10000 }
+  );
+  await expect(term).toBeHidden();
+  await page.locator('[data-testid="recreate-toggle"]').click();
+  // expanding re-mounts the pane, and it replays the ring from byte 0: the
+  // whole run — including the last lines that arrived after the fold — is
+  // still there to read.
+  await expect(term).toBeVisible();
+  await expect(term).toContainText("Created sandbox pi-ai", { timeout: 8000 });
+  await expect(term).toContainText("RESOLVE SETUP");
 });

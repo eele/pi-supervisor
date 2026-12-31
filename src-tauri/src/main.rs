@@ -4,6 +4,7 @@
 mod commands;
 mod config;
 mod pulllog;
+mod pty;
 mod psaudit;
 mod sandbox;
 mod services;
@@ -14,6 +15,7 @@ mod tokens;
 mod util;
 mod zot;
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -195,7 +197,124 @@ fn restore_window_state(app: &AppHandle) {
     }
 }
 
+/// Diagnostics entry point: run a command on a pseudoconsole and dump the raw
+/// stream, using the SAME code path as the recreate terminal pane.
+///
+/// `pi-supervisor.exe pty-probe --out <file> [--cols N] [--rows N]
+///  [--timeout-ms N] [--lines N] -- sbx run -d --name X <kit> <path>`
+///
+/// Existence reason: the recreate card cannot be exercised in the parallel-test
+/// fork (`recreate_sandbox` is gated there), so the TTY grammar of `sbx run -d`
+/// has to be inspectable some other way — and the shipping exe, not a
+/// throwaway script, is what proves the real path. Only `sbx` may be launched;
+/// nothing here is a general process runner.
+fn pty_probe(args: &[String]) -> i32 {
+    let mut out: Option<String> = None;
+    let mut cols = 120u16;
+    let mut rows = 30u16;
+    let mut timeout_ms: Option<u64> = None;
+    let mut echo_lines = 0usize;
+    let mut argv: Vec<String> = Vec::new();
+    // Index-based parse: every flag takes a value, `--` hands the rest over.
+    let mut i = 0usize;
+    while i < args.len() {
+        let num = |k: usize| args.get(k).and_then(|v| v.parse::<u32>().ok());
+        let used = match args[i].as_str() {
+            "--out" => {
+                out = args.get(i + 1).cloned();
+                2
+            }
+            "--cols" => {
+                cols = num(i + 1).map(|v| v as u16).unwrap_or(cols);
+                2
+            }
+            "--rows" => {
+                rows = num(i + 1).map(|v| v as u16).unwrap_or(rows);
+                2
+            }
+            "--timeout-ms" => {
+                timeout_ms = args.get(i + 1).and_then(|v| v.parse().ok());
+                2
+            }
+            "--lines" => {
+                echo_lines = num(i + 1).map(|v| v as usize).unwrap_or(0);
+                2
+            }
+            "--" => {
+                argv.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            other => {
+                eprintln!("pty-probe: unknown flag {other}");
+                return 2;
+            }
+        };
+        i += used;
+    }
+    let Some(out_path) = out else {
+        eprintln!("pty-probe: --out <file> is required");
+        return 2;
+    };
+    let prog = argv.first().map(|p| p.to_ascii_lowercase()).unwrap_or_default();
+    if prog != "sbx" && prog != "sbx.exe" {
+        eprintln!("pty-probe: only `sbx` may be run here (got {prog:?})");
+        return 2;
+    }
+    let mut file = match std::fs::File::create(&out_path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("pty-probe: cannot write {out_path}: {e}");
+            return 2;
+        }
+    };
+    let size = std::sync::Arc::new(pty::PtySize::new(cols, rows));
+    let mut dec = pty::Utf8Stream::default();
+    let mut settler = pty::LineSettler::default();
+    let mut shown: Vec<String> = Vec::new();
+    let run = crate::pty::pty_run(
+        &argv,
+        None,
+        &size,
+        &mut |raw| {
+            let _ = file.write_all(raw);
+            let _ = file.flush();
+            let text = dec.push(raw);
+            settler.push(&text, &mut |l| shown.push(l.to_string()));
+        },
+        timeout_ms,
+    );
+    let tail_text = dec.finish();
+    settler.push(&tail_text, &mut |l| shown.push(l.to_string()));
+    settler.finish(&mut |l| shown.push(l.to_string()));
+    match run {
+        Ok(r) => {
+            eprintln!(
+                "pty-probe: bytes={} code={:?} cancelled={} settled_lines={}",
+                r.bytes,
+                r.code,
+                r.cancelled,
+                shown.len()
+            );
+            if echo_lines > 0 {
+                for l in shown.iter().rev().take(echo_lines).rev() {
+                    println!("{l}");
+                }
+            }
+            r.code.unwrap_or(1) as i32
+        }
+        Err(e) => {
+            eprintln!("pty-probe: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
+    let early: Vec<String> = std::env::args().skip(1).collect();
+    if early.first().map(|a| a == "pty-probe").unwrap_or(false) {
+        // Before the single-instance plugin and before any window exists.
+        std::process::exit(pty_probe(&early[1..]));
+    }
     let (cfg, config_corrupt) = config::load_ex();
     let st = AppState::new(cfg, config_corrupt);
     // sbx children must bypass the proxy for the configured registry host.
@@ -219,6 +338,8 @@ fn main() {
             commands::get_sandbox,
             commands::recreate_sandbox,
             commands::get_recreate_state,
+            commands::get_recreate_terminal,
+            commands::resize_recreate_terminal,
             commands::cancel_recreate,
             commands::get_recreate_diagnostics,
             commands::copy_recreate_diagnostics,

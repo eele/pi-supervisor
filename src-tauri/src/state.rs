@@ -10,6 +10,119 @@ use crate::services::sessync::{EngineMsg, SessyncStatus};
 use crate::sessions::SessionsSnapshot;
 use crate::util::Flag;
 
+/// One delivered slice of the `sbx run -d` pseudoconsole stream. `seq` is
+/// per-recreate-run monotonic, which is what lets the terminal pane render
+/// every byte exactly once across polls.
+#[derive(Clone, serde::Serialize)]
+pub struct TermChunk {
+    pub seq: u64,
+    pub text: String,
+}
+
+/// What one `get_recreate_terminal` poll answers.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TermSnapshot {
+    /// Bumped when a new recreate starts: the pane clears itself on change.
+    pub epoch: u64,
+    /// Highest seq in the ring (the pane's next cursor).
+    pub seq: u64,
+    /// Bytes already evicted from the front of the ring, so the pane can say
+    /// "output scrolled" instead of silently losing it.
+    pub dropped_bytes: u64,
+    /// Geometry the pseudoconsole currently has.
+    pub cols: u16,
+    pub rows: u16,
+    pub chunks: Vec<TermChunk>,
+    /// The stream is still being written. The pane uses this to stop polling a
+    /// finished run without throwing away the buffer it already has.
+    pub open: bool,
+}
+
+/// Ring buffer of terminal text for the recreate run step.
+///
+/// Deliberately NOT `RecreateStep::log`: repaint frames from a pseudoconsole
+/// would crowd the log tail out of `MAX_STEP_LOG` (AGENTS.md), so the raw
+/// stream gets its own byte-capped ring while `log` keeps settled lines only.
+#[derive(Default)]
+pub struct TermRing {
+    chunks: Vec<(u64, String)>,
+    seq: u64,
+    epoch: u64,
+    bytes_total: u64,
+    bytes_dropped: u64,
+    /// false once the run step is over, so the pane stops polling a dead stream.
+    open: bool,
+}
+
+/// Kept backlog for the terminal pane. The full `sbx run -d` TTY stream of a
+/// cold pull is a few hundred KB including repaint frames; this holds that.
+pub const MAX_TERM_BYTES: usize = 384 * 1024;
+
+impl TermRing {
+    /// Start of a new recreate: the pane must be cleared, not continued.
+    pub fn begin(&mut self) {
+        self.epoch += 1;
+        self.chunks.clear();
+        self.seq = 0;
+        self.bytes_total = 0;
+        self.bytes_dropped = 0;
+        self.open = true;
+    }
+
+    /// Text is already validated UTF-8 (see [`crate::pty::Utf8Stream`]), which
+    /// is what makes it safe to carry through a JSON string into xterm.
+    pub fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.seq += 1;
+        self.bytes_total += text.len() as u64;
+        self.chunks.push((self.seq, text.to_string()));
+        let mut kept: usize = self.chunks.iter().map(|(_, t)| t.len()).sum();
+        while kept > MAX_TERM_BYTES && self.chunks.len() > 1 {
+            let (_, old) = self.chunks.remove(0);
+            kept -= old.len();
+            self.bytes_dropped += old.len() as u64;
+        }
+    }
+
+    /// Close the stream (run step finished). Buffered chunks stay readable so a
+    /// failed run's output remains on screen.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.bytes_total
+    }
+
+    /// Chunks with `seq > since`, plus the totals the pane needs.
+    pub fn since(&self, since: u64, cols: u16, rows: u16) -> TermSnapshot {
+        TermSnapshot {
+            epoch: self.epoch,
+            seq: self.seq,
+            dropped_bytes: self.bytes_dropped,
+            cols,
+            rows,
+            chunks: self
+                .chunks
+                .iter()
+                .filter(|(s, _)| *s > since)
+                .map(|(s, t)| TermChunk {
+                    seq: *s,
+                    text: t.clone(),
+                })
+                .collect(),
+            open: self.open,
+        }
+    }
+}
+
 /// Cap on per-step raw output kept in shared state (a chatty runtime must
 /// not grow it without bound). 400 lines × 500 chars is what `run_stream`
 /// already caps, so the step keeps the WHOLE tail of a normal run.
@@ -116,6 +229,9 @@ pub struct Aggregate {
 
 #[derive(serde::Serialize)]
 pub struct RecreateState {
+    /// Whether the `run -d` step renders as a terminal (ConPTY) or as the
+    /// synthesized layer bars — the card must not show both.
+    pub terminal: bool,
     pub active: bool,
     /// epoch ms when this run started; 0 = idle. Drives the ticking
     /// "… so far" counter in the timeline header.
@@ -153,6 +269,11 @@ pub struct AppState {
     /// before every step and around every streamed child (which is then
     /// killed by ITS OWN pid — never by image name).
     pub recreate_cancel: Arc<Flag>,
+    /// Raw pseudoconsole stream of the `sbx run -d` step, for the terminal
+    /// pane (see [`TermRing`]).
+    pub recreate_term: Mutex<TermRing>,
+    /// Geometry the pane asks for; read by the pseudoconsole pump loop.
+    pub recreate_term_size: Arc<crate::pty::PtySize>,
     /// Sanitized output of the last recreate (steps + logs), kept for the
     /// "Copy diagnostics" button after the run has already ended.
     pub recreate_diag: Mutex<RecreateState>,
@@ -211,6 +332,7 @@ impl AppState {
             }),
             sessions: Mutex::new(SessionsSnapshot::default()),
             recreate: Mutex::new(RecreateState {
+                terminal: false,
                 started_at_ms: 0,
                 active: false,
                 steps: Vec::new(),
@@ -220,7 +342,13 @@ impl AppState {
             }),
             recreate_busy: AtomicBool::new(false),
             recreate_cancel: Arc::new(Flag::new(false)),
+            recreate_term: Mutex::new(TermRing::default()),
+            recreate_term_size: Arc::new(crate::pty::PtySize::new(
+                crate::pty::DEFAULT_COLS,
+                crate::pty::DEFAULT_ROWS,
+            )),
             recreate_diag: Mutex::new(RecreateState {
+                terminal: false,
                 started_at_ms: 0,
                 active: false,
                 steps: Vec::new(),
